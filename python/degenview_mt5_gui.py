@@ -31,6 +31,7 @@ DEFAULTS: Dict[str, object] = {
     "clock": "auto",
     "symbols": "",
     "prefix": "MT5_",
+    "terminal": "",
 }
 
 
@@ -88,6 +89,7 @@ def to_settings(values: Dict[str, object]) -> core.Settings:
         server_time=str(values["clock"]),
         symbols=symbol_list(str(values["symbols"])),
         prefix=str(values["prefix"]).strip(),
+        terminal_path=str(values["terminal"]).strip().strip('"') or None,
     )
 
 
@@ -164,6 +166,7 @@ def main() -> None:
     symbols = tk.StringVar(value=str(values["symbols"]))
     url = tk.StringVar(value=str(values["url"]))
     prefix = tk.StringVar(value=str(values["prefix"]))
+    terminal = tk.StringVar(value=str(values["terminal"]))
 
     def row(index: int, text: str) -> None:
         ttk.Label(frame, text=text).grid(row=index, column=0, sticky="w", padx=(0, 10), pady=3)
@@ -186,6 +189,12 @@ def main() -> None:
     ttk.Entry(advanced, textvariable=url).grid(row=0, column=1, sticky="ew")
     ttk.Label(advanced, text="Name prefix").grid(row=0, column=2, sticky="w", padx=(14, 10))
     ttk.Entry(advanced, textvariable=prefix, width=10).grid(row=0, column=3)
+
+    ttk.Label(advanced, text="terminal64.exe").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(4, 0))
+    ttk.Entry(advanced, textvariable=terminal).grid(row=1, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+    ttk.Label(advanced, foreground="#555555",
+              text="Only when you run several MetaTrader 5 programs: the path of the one to use."
+              ).grid(row=2, column=1, columnspan=3, sticky="w")
 
     log = tk.Text(frame, height=10, state="disabled", wrap="word", relief="flat",
                   background="#f4f4f4", font=("Consolas", 9))
@@ -211,7 +220,7 @@ def main() -> None:
     def current() -> Dict[str, object]:
         rule = next((r for label, r in CLOCKS if label == clock.get()), "auto")
         return {"url": url.get(), "token": token.get(), "clock": rule,
-                "symbols": symbols.get(), "prefix": prefix.get()}
+                "symbols": symbols.get(), "prefix": prefix.get(), "terminal": terminal.get()}
 
     def poll() -> None:
         worker = state["worker"]

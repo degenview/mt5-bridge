@@ -222,7 +222,9 @@ class Mt5Terminal(Terminal):
         # A terminal that never answers must end in an error, not hang: 30 s, not the default 60.
         if not (mt5.initialize(path, timeout=30_000) if path else mt5.initialize(timeout=30_000)):
             raise BridgeError(f"Cannot reach the MetaTrader 5 terminal: {mt5.last_error()}. "
-                              "Start it, log in to an account and try again.")
+                              "Start it, log in to an account (File > Login to Trade Account) "
+                              "and try again. With several MetaTrader 5 programs installed, "
+                              "name the one to use.")
 
     def close(self) -> None:
         self.mt5.shutdown()
