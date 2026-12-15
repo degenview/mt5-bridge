@@ -119,7 +119,25 @@ class Worker:
         self.lines.put(("done", problem))
 
 
+def self_check(report: str) -> int:
+    """`DegenViewMT5Bridge.exe --check FILE`: writes into FILE whether the terminal bindings load.
+    The build runs it, and it tells a support request what is wrong without a window."""
+    try:
+        import MetaTrader5  # noqa: F401
+        text = f"ok MetaTrader5 {getattr(MetaTrader5, '__version__', '?')}"
+        code = 0
+    except Exception as error:  # report whatever it is
+        text = f"failed: {error!r}"
+        code = 1
+    with open(report, "w", encoding="utf-8") as handle:
+        handle.write(text + "\n")
+    return code
+
+
 def main() -> None:
+    import sys
+    if len(sys.argv) == 3 and sys.argv[1] == "--check":
+        raise SystemExit(self_check(sys.argv[2]))
     import tkinter as tk
     from tkinter import ttk
 

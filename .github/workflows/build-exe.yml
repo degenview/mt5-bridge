@@ -27,6 +27,9 @@ jobs:
       - name: Check the build
         shell: pwsh
         run: |
+          Start-Process dist/DegenViewMT5Bridge.exe -ArgumentList "--check", "$PWD/check.txt" -Wait
+          Get-Content check.txt
+          if (-not (Select-String -Path check.txt -Pattern "^ok")) { throw "the exe cannot load MetaTrader5" }
           $f = Get-Item dist/DegenViewMT5Bridge.exe
           "{0:N1} MB" -f ($f.Length / 1MB)
           (Get-FileHash $f -Algorithm SHA256).Hash
