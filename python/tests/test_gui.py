@@ -25,6 +25,12 @@ class SettingsFileTests(unittest.TestCase):
         gui.save(self.path, values)
         self.assertEqual(gui.load(self.path), values)
 
+    def test_a_file_edited_in_notepad_has_a_bom(self):
+        os.makedirs(os.path.dirname(self.path))
+        with open(self.path, "w", encoding="utf-8-sig") as handle:
+            json.dump({"token": "dvpush_x"}, handle)
+        self.assertEqual(gui.load(self.path)["token"], "dvpush_x")
+
     def test_damaged_file_is_the_defaults(self):
         os.makedirs(os.path.dirname(self.path))
         with open(self.path, "w") as handle:

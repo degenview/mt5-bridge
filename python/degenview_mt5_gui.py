@@ -58,7 +58,7 @@ def load(path: str) -> Dict[str, object]:
     """The saved settings over the defaults. A missing or damaged file is the defaults."""
     values = dict(DEFAULTS)
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8-sig") as handle:   # Notepad and PowerShell add a BOM
             saved = json.load(handle)
         if isinstance(saved, dict):
             for key in DEFAULTS:
