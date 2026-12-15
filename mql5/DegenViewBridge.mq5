@@ -411,7 +411,7 @@ Outcome Sync(Series &series)
       Alert("DegenViewBridge: DegenView refused the token. Check it in the EA's inputs.");
       return REFUSED;
      }
-   if(status != 200)
+   if(status != 200 && status != 201)   // 201: the series is new
      {
       Print("DegenViewBridge: ", series.broker, " was not registered: ", status, " ", answer);
       return REFUSED;

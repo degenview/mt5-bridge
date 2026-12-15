@@ -82,7 +82,8 @@ class Handler(BaseHTTPRequestHandler):
             if held and body.get("resolution") not in (None, held.get("resolution")):
                 return self.error(409, "symbol_fixed", "the candle length of a series cannot change")
             server.symbols[parts[2]] = {**(held or {}), **body}
-            return self.reply(200, {"symbol": f"CUSTOM:{parts[2]}"})
+            # As DegenView answers: 201 for a series it did not have.
+            return self.reply(200 if held else 201, {"symbol": f"CUSTOM:{parts[2]}"})
         if self.command == "GET" and parts[:2] == ["v1", "symbols"] and parts[-1] == "availability":
             code = parts[2]
             if code not in server.symbols:
