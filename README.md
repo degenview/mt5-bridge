@@ -4,15 +4,15 @@ Sends the candles of a MetaTrader 5 terminal to [DegenView](https://github.com/d
 where they are charted like any market: as `CUSTOM:EURUSD`, `CUSTOM:XAUUSD` and so on, on charts, in
 watchlists, in Pine scripts, alerts and replay.
 
-MetaTrader 5 has no public market-data API, so the data has to leave the terminal itself. Two ways
-do it, both using DegenView's push API (Settings ▸ Data Sources ▸ Add a push source):
+MetaTrader 5 has no public market-data API, so the data has to leave the terminal itself. Three ways
+do it, all using DegenView's push API (Settings ▸ Data Sources ▸ Add a push source):
 
-| | Expert Advisor | Python script |
-| --- | --- | --- |
-| File | `mql5/DegenViewBridge.mq5` | `python/degenview_mt5.py` |
-| Needs | Nothing but the terminal | Python 3.10+ and `pip install MetaTrader5` |
-| Runs | Inside the terminal, on one chart | Beside it, in a console |
-| Good for | Most people | Several terminals, headless, scripting |
+| | Windows app | Expert Advisor | Python script |
+| --- | --- | --- | --- |
+| File | `DegenViewMT5Bridge.exe` | `mql5/DegenViewBridge.mq5` | `python/degenview_mt5.py` |
+| Needs | Nothing to install | Nothing but the terminal | Python 3.10+ and `pip install MetaTrader5` |
+| Runs | In its own small window | Inside the terminal, on one chart | Beside it, in a console |
+| Good for | Most people | People who prefer to stay in the terminal | Several terminals, headless, scripting |
 
 Both do the same: register each symbol in DegenView, send the history the first time, then keep the
 forming bar current. Send M1 and DegenView builds every longer timeframe from it.
@@ -23,6 +23,23 @@ forming bar current. Send M1 and DegenView builds every longer timeframe from it
 > sent 50,000 M1 bars each, and after a terminal restart sent only the overlap. Not yet tried: live
 > ticks from a broker account, the real DegenView window, and the Python script against the
 > `MetaTrader5` package.
+
+## Windows app
+
+The easiest way. No Python, no files to copy into MetaTrader, no URL to allow in its options.
+
+1. In DegenView, open Settings ▸ Data Sources, add a push source and copy its token.
+2. Start MetaTrader 5 and log in to your account (a demo account works).
+3. Run `DegenViewMT5Bridge.exe` (from the latest build of the *Build Windows app* workflow, or a
+   release once there is one), paste the token and press Start.
+
+It reads the clock from a live price when the market is open ("Detect automatically"). Settings and a
+log (`bridge.log`) are kept in `%APPDATA%\DegenViewMT5Bridge`; with a token saved, it starts sending
+when you open it. Windows may warn that the app is from an unknown publisher: it is not code-signed.
+
+Status: built in CI from hash-pinned dependencies, and CI proves it can load the `MetaTrader5` package.
+Run in a Windows VM against a terminal with no account it reached the terminal's API but got
+`IPC timeout`; it has not yet been seen sending bars from a logged-in terminal.
 
 ## Requirements
 
@@ -70,7 +87,7 @@ set DEGENVIEW_TOKEN=dvpush_...
 python python\degenview_mt5.py --server-time ny-close --symbols EURUSD,XAUUSD
 ```
 
-`--server-time` has no default on purpose. Without `--symbols` it sends the Market Watch. `--once` sends
+`--server-time auto` reads the clock from a live price while the market is open (it fits ny-close and eu together for most of the year and takes ny-close). `--server-time` has no default on purpose. Without `--symbols` it sends the Market Watch. `--once` sends
 what is missing and stops; `--token-file` reads the token from a file; `--help` lists the rest.
 
 ## What you get
