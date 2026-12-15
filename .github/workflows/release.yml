@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to draft, e.g. v0.1.0 (the tag is created when the draft is published)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -33,8 +39,9 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.version || github.ref_name }}
+          TARGET: ${{ github.sha }}
         run: |
           $hash = (Get-FileHash dist/DegenViewMT5Bridge.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  DegenViewMT5Bridge.exe" | Set-Content dist/DegenViewMT5Bridge.exe.sha256
-          gh release create $env:TAG dist/DegenViewMT5Bridge.exe dist/DegenViewMT5Bridge.exe.sha256 --draft --generate-notes --title $env:TAG
+          gh release create $env:TAG dist/DegenViewMT5Bridge.exe dist/DegenViewMT5Bridge.exe.sha256 --draft --generate-notes --title $env:TAG --target $env:TARGET
