@@ -41,6 +41,17 @@ class SettingsFileTests(unittest.TestCase):
         self.assertNotIn("extra", loaded)
 
 
+class LogFileTests(unittest.TestCase):
+    def test_lines_append_and_a_big_file_starts_over(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "deeper", "bridge.log")
+            gui.append_log(path, "one")
+            gui.append_log(path, "two")
+            self.assertEqual([l.split("  ", 1)[1] for l in open(path).read().splitlines()], ["one", "two"])
+            gui.append_log(path, "three", limit=5)
+            self.assertEqual(len(open(path).read().splitlines()), 1)
+
+
 class ConversionTests(unittest.TestCase):
     def test_symbols_split_on_commas_spaces_and_semicolons(self):
         self.assertEqual(gui.symbol_list("EURUSD, XAUUSD;GBPUSD  US30"),

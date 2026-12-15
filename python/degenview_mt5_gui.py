@@ -39,6 +39,21 @@ def settings_path() -> str:
     return os.path.join(base, "DegenViewMT5Bridge", "settings.json")
 
 
+def log_path() -> str:
+    return os.path.join(os.path.dirname(settings_path()), "bridge.log")
+
+
+def append_log(path: str, line: str, limit: int = 1_000_000) -> None:
+    """One line at the end of the log file, which starts over when it passes `limit` bytes."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        mode = "w" if os.path.exists(path) and os.path.getsize(path) > limit else "a"
+        with open(path, mode, encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {line}\n")
+    except OSError:
+        pass
+
+
 def load(path: str) -> Dict[str, object]:
     """The saved settings over the defaults. A missing or damaged file is the defaults."""
     values = dict(DEFAULTS)
@@ -169,6 +184,7 @@ def main() -> None:
     state: Dict[str, Optional[Worker]] = {"worker": None}
 
     def add(line: str) -> None:
+        append_log(log_path(), line)
         log.configure(state="normal")
         log.insert("end", f"{time.strftime('%H:%M:%S')}  {line}\n")
         log.see("end")
@@ -227,6 +243,7 @@ def main() -> None:
     button.configure(command=toggle)
     root.protocol("WM_DELETE_WINDOW", close)
     root.after(200, poll)
+    append_log(log_path(), f"started {core.__version__}")
     if str(values["token"]).strip():
         root.after(400, toggle)   # set up before: start sending on its own
     else:
