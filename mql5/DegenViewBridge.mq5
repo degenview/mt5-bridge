@@ -5,7 +5,7 @@
 //+------------------------------------------------------------------+
 #property copyright "DegenView"
 #property link      "https://github.com/degenview/mt5-bridge"
-#property version   "0.10"
+#property version   "1.00"
 #property description "Sends candles to a DegenView push source on this computer, where they are"
 #property description "charted as CUSTOM:<NAME> symbols. Uses no trading functions."
 #property description "Allow the URL under Tools > Options > Expert Advisors > Allow WebRequest."
@@ -20,8 +20,8 @@ enum ENUM_DAYLIGHT
 
 enum ENUM_VOLUME_KIND
   {
-   VOLUME_TICK = 0,    // Tick volume (forex has no other)
-   VOLUME_REAL = 1     // Real volume (stocks, futures)
+   BRIDGE_VOLUME_TICK = 0,    // Tick volume (forex has no other)
+   BRIDGE_VOLUME_REAL = 1     // Real volume (stocks, futures)
   };
 
 input string          InpUrl           = "http://127.0.0.1:8766"; // DegenView push source address
@@ -31,7 +31,7 @@ input ENUM_DAYLIGHT   InpDaylight      = DAYLIGHT_US; // Server clock: which day
 input string          InpSymbols       = "";    // Symbols, comma separated (empty: Market Watch)
 input ENUM_TIMEFRAMES InpTimeframe     = PERIOD_M1; // Candle length to send
 input int             InpHistoryBars   = 50000; // Bars of history sent the first time
-input ENUM_VOLUME_KIND InpVolume       = VOLUME_TICK; // Volume to send
+input ENUM_VOLUME_KIND InpVolume       = BRIDGE_VOLUME_TICK; // Volume to send
 input string          InpPrefix        = "";    // Put in front of every code, e.g. MT5_
 input string          InpMap           = "";    // Own names: XAUUSD.r=GOLD,US30.cash=DOW
 input int             InpPollMs        = 1000;  // Milliseconds between polls
@@ -324,7 +324,7 @@ string Observation(const string broker, const MqlRates &bar)
   {
    int digits = (int)SymbolInfoInteger(broker, SYMBOL_DIGITS);
    datetime utc = ToUtc(bar.time);
-   double volume = (InpVolume == VOLUME_REAL) ? (double)bar.real_volume : (double)bar.tick_volume;
+   double volume = (InpVolume == BRIDGE_VOLUME_REAL) ? (double)bar.real_volume : (double)bar.tick_volume;
    return "{\"time\":" + IntegerToString((long)utc * 1000) +
           ",\"open\":" + DoubleToString(bar.open, digits) +
           ",\"high\":" + DoubleToString(bar.high, digits) +
