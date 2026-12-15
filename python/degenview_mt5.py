@@ -214,14 +214,14 @@ class Mt5Terminal(Terminal):
         try:
             import MetaTrader5 as mt5  # type: ignore[import-not-found]
         except ImportError:
-            raise SystemExit(
+            raise BridgeError(
                 "The MetaTrader5 package is not installed (it exists for Windows only):\n"
                 "    pip install MetaTrader5"
             )
         self.mt5 = mt5
         if not (mt5.initialize(path) if path else mt5.initialize()):
-            raise SystemExit(f"Cannot reach the MetaTrader 5 terminal: {mt5.last_error()}. "
-                             "Start it, log in to an account and try again.")
+            raise BridgeError(f"Cannot reach the MetaTrader 5 terminal: {mt5.last_error()}. "
+                              "Start it, log in to an account and try again.")
 
     def close(self) -> None:
         self.mt5.shutdown()
@@ -286,6 +286,11 @@ class Mt5Terminal(Terminal):
 # ---------------------------------------------------------------------------------------------
 # DegenView
 # ---------------------------------------------------------------------------------------------
+
+
+class BridgeError(Exception):
+    """Something the user can fix, in words for the user. The command line prints it; the window
+    shows it."""
 
 
 class Unreachable(Exception):
@@ -517,7 +522,7 @@ class Bridge:
                 sleep(interval)
             except Unreachable as error:
                 if once:
-                    raise SystemExit(f"DegenView is not listening at {self.client.url}: {error}")
+                    raise BridgeError(f"DegenView is not listening at {self.client.url}: {error}")
                 if not down:
                     self.log(f"DegenView is not reachable ({error}); trying again")
                 down = True
@@ -571,7 +576,8 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         description="Sends MetaTrader 5 candles to a DegenView push source.",
     )
     parser.add_argument("--server-time", required=True, metavar="RULE",
-                        help="the broker's server clock: ny-close, eu, utc, us:+N, eu:+N or +N "
+                        help="the broker's server clock: ny-close, eu, utc, us:+N, eu:+N or +N, or "
+                             "auto to read it from a live tick while the market is open "
                              "(there is no default: a wrong one shifts every bar)")
     parser.add_argument("--symbols", metavar="A,B", help="broker symbols to send (default: the "
                         "terminal's Market Watch)")
@@ -594,47 +600,122 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    arguments = parse_arguments(argv)
-    try:
-        rule = TimeRule.parse(arguments.server_time)
-    except ValueError as error:
-        raise SystemExit(str(error))
-    token = _token(arguments)
-    overrides = _mapping(arguments.map)
-    terminal = Mt5Terminal(arguments.terminal_path)
-    try:
-        bridge = Bridge(
-            terminal, Client(arguments.url, token), rule, arguments.timeframe,
-            arguments.history_bars, arguments.volume, arguments.prefix, overrides,
-            log=lambda line: print(f"{time.strftime('%H:%M:%S')} {line}", flush=True),
+# The rules "auto" tries, in the order it prefers when several fit the clock right now.
+AUTO_RULES = ("ny-close", "eu", "utc")
+
+
+def detect_rules(terminal: Terminal, names: Sequence[str], now: Optional[int] = None) -> List[str]:
+    """The server-time rules that agree with the newest live tick, best first; none when the
+    market looks closed (a stale tick reads as some other clock) or no rule fits.
+
+    ny-close and eu agree except for a few weeks around the March and October/November clock
+    changes, so for most of the year more than one fits: the first is a guess."""
+    now = int(time.time()) if now is None else now
+    ticks = [t for t in (terminal.last_tick_time(n) for n in list(names)[:10]) if t is not None]
+    if not ticks:
+        return []
+    measured = max(ticks) - now
+    return [spec for spec in AUTO_RULES
+            if abs(TimeRule.parse(spec).offset_at_utc(now) - measured) < 1800]
+
+
+@dataclasses.dataclass
+class Settings:
+    url: str
+    token: str
+    server_time: str                   # a rule, or "auto"
+    symbols: List[str] = dataclasses.field(default_factory=list)   # empty: the Market Watch
+    timeframe: str = "M1"
+    history_bars: int = 50_000
+    volume: str = "tick"
+    prefix: str = ""
+    overrides: Dict[str, str] = dataclasses.field(default_factory=dict)
+    terminal_path: Optional[str] = None
+    interval: float = 1.0
+    once: bool = False
+
+
+def start(settings: Settings, log: Callable[[str], None] = print,
+          keep_going: Callable[[], bool] = lambda: True,
+          terminal: Optional[Terminal] = None) -> None:
+    """Connects to the terminal and DegenView and sends until `keep_going` says stop. Raises
+    BridgeError for what the user can fix."""
+    if not settings.token.strip():
+        raise BridgeError(
+            "No push token. It is shown once in DegenView, under Settings > Data Sources, when "
+            "the push source is created."
         )
-        names = ([s.strip() for s in arguments.symbols.split(",") if s.strip()]
-                 if arguments.symbols else terminal.market_watch())
+    opened = terminal is None
+    if terminal is None:
+        terminal = Mt5Terminal(settings.terminal_path)
+    try:
+        names = settings.symbols or terminal.market_watch()
         if not names:
-            raise SystemExit("No symbols: show some in the terminal's Market Watch or give --symbols.")
+            raise BridgeError("No symbols: show some in the terminal's Market Watch (View > "
+                              "Market Watch) or name them.")
+        spec = settings.server_time.strip().lower()
+        if spec == "auto":
+            fits = detect_rules(terminal, names)
+            if not fits:
+                raise BridgeError(
+                    "Cannot tell the broker's clock: the market looks closed. Try again when it "
+                    "is open, or pick the clock yourself."
+                )
+            spec = fits[0]
+            others = f" ({', '.join(fits[1:])} fit too)" if len(fits) > 1 else ""
+            log(f"Broker clock: {spec}{others}")
+        try:
+            rule = TimeRule.parse(spec)
+        except ValueError as error:
+            raise BridgeError(str(error))
+        bridge = Bridge(
+            terminal, Client(settings.url, settings.token.strip()), rule, settings.timeframe,
+            settings.history_bars, settings.volume, settings.prefix, settings.overrides, log=log,
+        )
         bridge.add_symbols(names)
         if not bridge.series:
-            raise SystemExit("None of the symbols could be sent.")
+            raise BridgeError("None of the symbols could be sent.")
         warning = bridge.check_clock()
         if warning:
-            print(f"WARNING: {warning}", file=sys.stderr, flush=True)
+            log(f"WARNING: {warning}")
         try:
-            bridge.run(arguments.interval, arguments.once)
+            bridge.run(settings.interval, settings.once, keep_going=keep_going)
         except ApiError as error:
             if error.status == 401:
-                raise SystemExit("DegenView refused the token. Check it, or make a new one in "
-                                 "Settings > Data Sources > the push source > New token.")
+                raise BridgeError("DegenView refused the token. Check it, or make a new one in "
+                                  "Settings > Data Sources > the push source > New token.")
             if error.status == 403 and error.code in ("forbidden", "source_disabled"):
-                raise SystemExit(f"DegenView refused: {error.message}. The push source needs "
-                                 "\"add and describe symbols\" switched on, and to be enabled.")
-            raise SystemExit(str(error))
-        except KeyboardInterrupt:
-            pass
+                raise BridgeError(f"DegenView refused: {error.message}. The push source needs "
+                                  "\"add and describe symbols\" switched on, and to be enabled.")
+            raise BridgeError(str(error))
     finally:
         close = getattr(terminal, "close", None)
-        if close:
+        if opened and close:
             close()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    arguments = parse_arguments(argv)
+    settings = Settings(
+        url=arguments.url,
+        token=_token(arguments),
+        server_time=arguments.server_time,
+        symbols=[s.strip() for s in arguments.symbols.split(",") if s.strip()] if arguments.symbols else [],
+        timeframe=arguments.timeframe,
+        history_bars=arguments.history_bars,
+        volume=arguments.volume,
+        prefix=arguments.prefix,
+        overrides=_mapping(arguments.map),
+        terminal_path=arguments.terminal_path,
+        interval=arguments.interval,
+        once=arguments.once,
+    )
+    try:
+        start(settings, log=lambda line: print(f"{time.strftime('%H:%M:%S')} {line}", flush=True))
+    except BridgeError as error:
+        raise SystemExit(str(error))
+    except KeyboardInterrupt:
+        pass
     return 0
 
 

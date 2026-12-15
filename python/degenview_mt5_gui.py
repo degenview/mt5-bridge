@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""A small window around degenview_mt5, for people who do not use a command line.
+
+It is what the Windows download (DegenViewMT5Bridge.exe) runs. Settings are kept in
+%APPDATA%\\DegenViewMT5Bridge\\settings.json, token included: the push API only answers on this
+computer, so the token opens nothing beyond it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import time
+from typing import Dict, List, Optional
+
+import degenview_mt5 as core
+
+# What the "Broker clock" list shows, and the rule each entry means.
+CLOCKS = [
+    ("Detect automatically (the market must be open)", "auto"),
+    ("New York based, GMT+2 / GMT+3 in summer (most brokers)", "ny-close"),
+    ("Europe based, GMT+2 / GMT+3 in summer", "eu"),
+    ("UTC", "utc"),
+]
+
+DEFAULTS: Dict[str, object] = {
+    "url": core.DEFAULT_URL,
+    "token": "",
+    "clock": "auto",
+    "symbols": "",
+    "prefix": "MT5_",
+}
+
+
+def settings_path() -> str:
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "DegenViewMT5Bridge", "settings.json")
+
+
+def load(path: str) -> Dict[str, object]:
+    """The saved settings over the defaults. A missing or damaged file is the defaults."""
+    values = dict(DEFAULTS)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        if isinstance(saved, dict):
+            for key in DEFAULTS:
+                if isinstance(saved.get(key), str):
+                    values[key] = saved[key]
+    except (OSError, ValueError):
+        pass
+    return values
+
+
+def save(path: str, values: Dict[str, object]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".new"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump({key: values[key] for key in DEFAULTS}, handle, indent=2)
+    os.replace(temporary, path)
+
+
+def symbol_list(text: str) -> List[str]:
+    return [part.strip() for part in text.replace(";", ",").replace(" ", ",").split(",") if part.strip()]
+
+
+def to_settings(values: Dict[str, object]) -> core.Settings:
+    return core.Settings(
+        url=str(values["url"]).strip() or core.DEFAULT_URL,
+        token=str(values["token"]).strip(),
+        server_time=str(values["clock"]),
+        symbols=symbol_list(str(values["symbols"])),
+        prefix=str(values["prefix"]).strip(),
+    )
+
+
+class Worker:
+    """Runs the bridge on its own thread. `lines` carries what to show; the last line of a
+    finished run is a ("done", message-or-None) pair."""
+
+    def __init__(self, settings: core.Settings) -> None:
+        self.settings = settings
+        self.lines: "queue.Queue[tuple]" = queue.Queue()
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def begin(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stopping.set()
+
+    def run(self) -> None:
+        problem: Optional[str] = None
+        try:
+            core.start(self.settings, lambda line: self.lines.put(("log", line)),
+                       lambda: not self.stopping.is_set())
+        except core.BridgeError as error:
+            problem = str(error)
+        except Exception as error:  # a bug: say so rather than vanish
+            problem = f"Unexpected error: {error!r}"
+        self.lines.put(("done", problem))
+
+
+def main() -> None:
+    import tkinter as tk
+    from tkinter import ttk
+
+    path = settings_path()
+    values = load(path)
+
+    root = tk.Tk()
+    root.title(f"DegenView MT5 Bridge {core.__version__}")
+    root.minsize(560, 460)
+    frame = ttk.Frame(root, padding=14)
+    frame.pack(fill="both", expand=True)
+    frame.columnconfigure(1, weight=1)
+    frame.rowconfigure(7, weight=1)
+
+    ttk.Label(frame, text="Sends MetaTrader 5 prices to DegenView as CUSTOM: symbols.",
+              font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
+    ttk.Label(frame, justify="left", foreground="#555555", text=(
+        "Open DegenView and MetaTrader 5 first (log in to your account). In DegenView, go to\n"
+        "Settings > Data Sources, add a push source and copy its token here.")
+    ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 10))
+
+    token = tk.StringVar(value=str(values["token"]))
+    clock = tk.StringVar(value=next((label for label, rule in CLOCKS if rule == values["clock"]), CLOCKS[0][0]))
+    symbols = tk.StringVar(value=str(values["symbols"]))
+    url = tk.StringVar(value=str(values["url"]))
+    prefix = tk.StringVar(value=str(values["prefix"]))
+
+    def row(index: int, text: str) -> None:
+        ttk.Label(frame, text=text).grid(row=index, column=0, sticky="w", padx=(0, 10), pady=3)
+
+    row(2, "Push token")
+    token_entry = ttk.Entry(frame, textvariable=token, show="•")
+    token_entry.grid(row=2, column=1, sticky="ew")
+    row(3, "Broker clock")
+    ttk.Combobox(frame, textvariable=clock, state="readonly",
+                 values=[label for label, _ in CLOCKS]).grid(row=3, column=1, sticky="ew")
+    row(4, "Symbols")
+    ttk.Entry(frame, textvariable=symbols).grid(row=4, column=1, sticky="ew")
+    ttk.Label(frame, foreground="#555555", text="Empty sends everything in MetaTrader's Market Watch."
+              ).grid(row=5, column=1, sticky="w")
+
+    advanced = ttk.Frame(frame)
+    advanced.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 8))
+    advanced.columnconfigure(1, weight=1)
+    ttk.Label(advanced, text="DegenView address").grid(row=0, column=0, sticky="w", padx=(0, 10))
+    ttk.Entry(advanced, textvariable=url).grid(row=0, column=1, sticky="ew")
+    ttk.Label(advanced, text="Name prefix").grid(row=0, column=2, sticky="w", padx=(14, 10))
+    ttk.Entry(advanced, textvariable=prefix, width=10).grid(row=0, column=3)
+
+    log = tk.Text(frame, height=10, state="disabled", wrap="word", relief="flat",
+                  background="#f4f4f4", font=("Consolas", 9))
+    log.grid(row=7, column=0, columnspan=2, sticky="nsew")
+
+    bottom = ttk.Frame(frame)
+    bottom.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+    bottom.columnconfigure(0, weight=1)
+    status = tk.StringVar(value="Not running.")
+    ttk.Label(bottom, textvariable=status, wraplength=380, justify="left").grid(row=0, column=0, sticky="w")
+    button = ttk.Button(bottom, text="Start")
+    button.grid(row=0, column=1, sticky="e")
+
+    state: Dict[str, Optional[Worker]] = {"worker": None}
+
+    def add(line: str) -> None:
+        log.configure(state="normal")
+        log.insert("end", f"{time.strftime('%H:%M:%S')}  {line}\n")
+        log.see("end")
+        log.configure(state="disabled")
+
+    def current() -> Dict[str, object]:
+        rule = next((r for label, r in CLOCKS if label == clock.get()), "auto")
+        return {"url": url.get(), "token": token.get(), "clock": rule,
+                "symbols": symbols.get(), "prefix": prefix.get()}
+
+    def poll() -> None:
+        worker = state["worker"]
+        if worker is not None:
+            while True:
+                try:
+                    kind, payload = worker.lines.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "log":
+                    add(payload)
+                    status.set("Sending. Leave this window open (you can minimise it).")
+                else:
+                    state["worker"] = None
+                    button.configure(text="Start", state="normal")
+                    status.set(payload if payload else "Stopped.")
+                    if payload:
+                        add(payload)
+                    break
+        root.after(200, poll)
+
+    def toggle() -> None:
+        worker = state["worker"]
+        if worker is not None:
+            worker.stop()
+            button.configure(state="disabled")
+            status.set("Stopping…")
+            return
+        chosen = current()
+        try:
+            save(path, chosen)
+        except OSError as error:
+            add(f"Could not save settings: {error}")
+        worker = Worker(to_settings(chosen))
+        state["worker"] = worker
+        button.configure(text="Stop")
+        status.set("Connecting…")
+        worker.begin()
+
+    def close() -> None:
+        worker = state["worker"]
+        if worker is not None:
+            worker.stop()
+            worker.thread.join(3)
+        root.destroy()
+
+    button.configure(command=toggle)
+    root.protocol("WM_DELETE_WINDOW", close)
+    root.after(200, poll)
+    if str(values["token"]).strip():
+        root.after(400, toggle)   # set up before: start sending on its own
+    else:
+        token_entry.focus_set()
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -315,7 +316,7 @@ class BridgeTests(unittest.TestCase):
     def test_once_stops_when_degenview_is_closed(self):
         self.server.refuse = True
         built = self.make(FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)}))
-        with self.assertRaises(SystemExit) as stopped:
+        with self.assertRaises(bridge.BridgeError) as stopped:
             built.run(interval=1, once=True)
         self.assertIn("not listening", str(stopped.exception))
 
@@ -355,6 +356,95 @@ class BridgeTests(unittest.TestCase):
         # A tick a day old is a closed market, not a clock.
         terminal.ticks["EURUSD"] = now - 20 * 3600
         self.assertIsNone(built.check_clock())
+
+
+class DetectTests(unittest.TestCase):
+    def fits(self, now_utc, offset_h, stale_s=0):
+        now = bridge.TimeRule.parse("utc").to_utc(now_utc)
+        terminal = FakeTerminal({"EURUSD": []}, {"EURUSD": now + int(offset_h * 3600) - stale_s})
+        return bridge.detect_rules(terminal, ["EURUSD"], now)
+
+    def test_winter_clock_fits_ny_close_and_eu(self):
+        self.assertEqual(self.fits(utc(2026, 1, 15, 12), 2), ["ny-close", "eu"])
+
+    def test_the_weeks_the_clocks_disagree_tell_them_apart(self):
+        # 2026-03-20: Europe is still on winter time, the US already on summer time.
+        self.assertEqual(self.fits(utc(2026, 3, 20, 12), 3), ["ny-close"])
+        self.assertEqual(self.fits(utc(2026, 3, 20, 12), 2), ["eu"])
+
+    def test_utc_is_found(self):
+        self.assertEqual(self.fits(utc(2026, 1, 15, 12), 0), ["utc"])
+
+    def test_a_stale_tick_is_not_a_clock(self):
+        self.assertEqual(self.fits(utc(2026, 1, 17, 12), 2, stale_s=20 * 3600), [])
+
+    def test_no_ticks_no_answer(self):
+        self.assertEqual(bridge.detect_rules(FakeTerminal({"EURUSD": []}), ["EURUSD"]), [])
+
+    def test_the_newest_tick_counts(self):
+        now = utc(2026, 1, 15, 12)
+        terminal = FakeTerminal({"A": [], "B": []}, {"A": now + 7200, "B": now + 7200 - 36000})
+        self.assertEqual(bridge.detect_rules(terminal, ["A", "B"], now), ["ny-close", "eu"])
+
+
+class StartTests(unittest.TestCase):
+    def setUp(self):
+        self.server = PushServer()
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.server_close)
+        self.logs = []
+
+    def settings(self, **changes):
+        base = dict(url=self.server.url, token=TOKEN, server_time="utc", once=True)
+        base.update(changes)
+        return bridge.Settings(**base)
+
+    def test_sends_the_market_watch_and_stops(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 10)})
+        bridge.start(self.settings(), self.logs.append, terminal=terminal)
+        self.assertEqual(len(self.server.posted("EURUSD")), 10)
+
+    def test_auto_reads_the_clock_from_a_live_tick(self):
+        now = int(time.time())
+        offset = bridge.TimeRule.parse("ny-close").offset_at_utc(now)
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)}, {"EURUSD": now + offset})
+        bridge.start(self.settings(server_time="auto"), self.logs.append, terminal=terminal)
+        self.assertTrue(any(line.startswith("Broker clock: ny-close") for line in self.logs))
+
+    def test_auto_with_a_closed_market_asks_the_user(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)})
+        with self.assertRaises(bridge.BridgeError) as stopped:
+            bridge.start(self.settings(server_time="auto"), self.logs.append, terminal=terminal)
+        self.assertIn("closed", str(stopped.exception))
+        self.assertEqual(self.server.requests, [])
+
+    def test_no_token_is_said_in_words(self):
+        with self.assertRaises(bridge.BridgeError) as stopped:
+            bridge.start(self.settings(token="  "), self.logs.append,
+                         terminal=FakeTerminal({"EURUSD": []}))
+        self.assertIn("push token", str(stopped.exception))
+
+    def test_a_wrong_token_says_so(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)})
+        with self.assertRaises(bridge.BridgeError) as stopped:
+            bridge.start(self.settings(token="wrong"), self.logs.append, terminal=terminal)
+        self.assertIn("refused the token", str(stopped.exception))
+
+    def test_stop_ends_the_loop(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)})
+        calls = []
+        def keep_going():
+            calls.append(1)
+            return len(calls) < 4
+        bridge.start(self.settings(once=False, interval=0), self.logs.append, keep_going, terminal)
+        self.assertEqual(len(calls), 4)
+
+    def test_named_symbols_win_over_the_market_watch(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3),
+                                 "GBPUSD": minute_bars(utc(2026, 1, 15), 3)})
+        bridge.start(self.settings(symbols=["GBPUSD"]), self.logs.append, terminal=terminal)
+        self.assertEqual(self.server.posted("EURUSD"), {})
+        self.assertEqual(len(self.server.posted("GBPUSD")), 3)
 
 
 if __name__ == "__main__":
