@@ -137,29 +137,33 @@ def self_check(report: str) -> int:
 
 
 def probe(report: str, path: str) -> int:
-    """`--probe FILE [terminal64.exe]`: tries to reach the terminal and writes what happened."""
-    lines: List[str] = []
+    """`--probe FILE [terminal64.exe]`: tries to reach the terminal and writes what happened,
+    line by line, so a call that never returns still shows where."""
+    def say(text: str) -> None:
+        with open(report, "a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+
+    open(report, "w").close()
     try:
         import MetaTrader5 as mt5
-        lines.append(f"package {getattr(mt5, '__version__', '?')} author {getattr(mt5, '__author__', '?')}")
+        say(f"package {getattr(mt5, '__version__', '?')}")
         for label, args in (("default", {}), ("path", {"path": path} if path else None)):
             if args is None:
                 continue
+            say(f"calling initialize {label}")
             started = time.time()
-            ok = mt5.initialize(timeout=60_000, **args)
-            lines.append(f"initialize {label}: {ok} {mt5.last_error()} after {time.time() - started:.0f}s")
+            ok = mt5.initialize(timeout=20_000, **args)
+            say(f"initialize {label}: {ok} {mt5.last_error()} after {time.time() - started:.0f}s")
             if ok:
-                lines.append(f"terminal_info: {mt5.terminal_info()}")
-                lines.append(f"account_info login: {getattr(mt5.account_info(), 'login', None)}")
-                lines.append(f"version: {mt5.version()}")
-                lines.append(f"symbols: {len(mt5.symbols_get() or [])}")
+                say(f"terminal_info: {mt5.terminal_info()}")
+                say(f"account login: {getattr(mt5.account_info(), 'login', None)}")
+                say(f"version: {mt5.version()}")
+                say(f"symbols: {len(mt5.symbols_get() or [])}")
                 mt5.shutdown()
                 break
             mt5.shutdown()
     except Exception as error:
-        lines.append(f"failed: {error!r}")
-    with open(report, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + "\n")
+        say(f"failed: {error!r}")
     return 0
 
 
