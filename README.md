@@ -1,2 +1,103 @@
-# mt5-bridge
-Pipes MetaTrader 5 market data into DegenView as custom data sources
+# DegenView MT5 bridge
+
+Sends the candles of a MetaTrader 5 terminal to [DegenView](https://github.com/degenview/degenview),
+where they are charted like any market: as `CUSTOM:EURUSD`, `CUSTOM:XAUUSD` and so on, on charts, in
+watchlists, in Pine scripts, alerts and replay.
+
+MetaTrader 5 has no public market-data API, so the data has to leave the terminal itself. Two ways
+do it, both using DegenView's push API (Settings ▸ Data Sources ▸ Add a push source):
+
+| | Expert Advisor | Python script |
+| --- | --- | --- |
+| File | `mql5/DegenViewBridge.mq5` | `python/degenview_mt5.py` |
+| Needs | Nothing but the terminal | Python 3.9+ and `pip install MetaTrader5` |
+| Runs | Inside the terminal, on one chart | Beside it, in a console |
+| Good for | Most people | Several terminals, headless, scripting |
+
+Both do the same: register each symbol in DegenView, send the history the first time, then keep the
+forming bar current. Send M1 and DegenView builds every longer timeframe from it.
+
+> **Status.** The Python script is tested against a stand-in for the push API
+> (`python -m unittest discover -s python/tests`). The Expert Advisor is written but has not yet been
+> compiled or run in a terminal: treat it as untested.
+
+## Requirements
+
+- **DegenView and MetaTrader 5 on the same computer.** The push API listens on `127.0.0.1` only, and
+  only while DegenView is open. The Python package for MetaTrader 5 exists for Windows only.
+- A push source in DegenView with **"add and describe symbols"** switched on, and its token (shown once).
+- A terminal that is logged in to an account.
+
+## Tell it what your broker's clock is
+
+MetaTrader stamps every bar with the **broker's server time, as if it were UTC**. Nothing in the
+terminal says what that clock is, so you say it, and a wrong answer shifts every bar by hours. Most
+forex brokers keep GMT+2 in winter and GMT+3 in summer, switching on the **US** dates (so a New York
+close is midnight): that is `ny-close`.
+
+| Rule | Server clock |
+| --- | --- |
+| `ny-close` | GMT+2, GMT+3 while the US is on daylight saving time |
+| `eu` | GMT+2, GMT+3 while Europe is (EET/EEST) |
+| `utc` | UTC |
+| `us:+N`, `eu:+N` | GMT+N, one hour more on US or European daylight saving |
+| `+N`, `-N` | GMT+N all year (`+5.5` works) |
+
+To find yours: with the market open, compare a chart's newest bar with a clock set to UTC. The bridge
+also compares the newest tick with your computer's clock when it starts and warns when they disagree
+(a closed market looks like a different clock, so it only warns). Ask your broker if unsure.
+
+## Expert Advisor
+
+1. In MetaTrader: **File ▸ Open Data Folder**, copy `DegenViewBridge.mq5` into `MQL5\Experts`.
+2. Open it in MetaEditor (F4) and compile (F7).
+3. **Tools ▸ Options ▸ Expert Advisors ▸ Allow WebRequest for listed URL**: add
+   `http://127.0.0.1:8766` (the push source's address).
+4. Drag **DegenViewBridge** onto any chart. In its inputs paste the token and set the server clock
+   (`InpStandardHours` and `InpDaylight`: `ny-close` is 2 and US, `eu` is 2 and EU, `utc` is 0 and None).
+5. The chart shows how many symbols are being sent. Leave the chart open.
+
+By default it sends every symbol in **Market Watch**; `InpSymbols` names some instead.
+
+## Python script
+
+```
+pip install MetaTrader5
+set DEGENVIEW_TOKEN=dvpush_...
+python python\degenview_mt5.py --server-time ny-close --symbols EURUSD,XAUUSD
+```
+
+`--server-time` has no default on purpose. Without `--symbols` it sends the Market Watch. `--once` sends
+what is missing and stops; `--token-file` reads the token from a file; `--help` lists the rest.
+
+## What you get
+
+- **Names.** A broker name becomes a DegenView code: letters, digits and `_`, upper case, up to 32.
+  `EURUSD.r` is `EURUSD_R`, `#AAPL` is `AAPL`. A code is identity (saved charts and alerts keep it), so
+  give your own where you want to (`--map XAUUSD.r=GOLD`, or `InpMap`), and `--prefix MT5_` keeps the
+  terminal's symbols apart from other `CUSTOM:` ones.
+- **History.** The first time, the newest 50,000 bars (`--history-bars`), as far as the terminal has
+  them: its **Max bars in chart** setting (Tools ▸ Options ▸ Charts) is the limit, 100,000 by default
+  (about 70 days of M1 on forex). Afterwards only what is missing, a few bars back. Raise the limit and
+  restart to send more.
+- **Volume.** Tick volume (the number of price changes), which is all forex has. Stocks and futures
+  can send real volume (`--volume real`, `InpVolume`).
+- **Calendar.** Symbols under `Forex` in the terminal's tree use DegenView's forex week; the rest are
+  around the clock, so a daily candle is cut at the series' time zone.
+- **Never traded.** DegenView never trades on these series, and neither program uses a trading function.
+- **DegenView closed.** Both keep trying and send what was missed when it opens: repeats change nothing.
+- **Prices are the broker's** (CFD prices, their spread), not an exchange's.
+
+## Development
+
+```
+python -m unittest discover -s python/tests -v
+```
+
+The tests run the bridge against a stand-in for the push API and a scripted terminal, so they need
+neither MetaTrader nor DegenView. The server-time rules in `mql5/DegenViewBridge.mq5` and
+`python/degenview_mt5.py` are written twice and must agree.
+
+## License
+
+GPL-3.0-only, as DegenView.

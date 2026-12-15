@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""Sends MetaTrader 5 candles to DegenView's push API.
+
+The bridge reads bars from a running, logged-in MetaTrader 5 terminal (the `MetaTrader5`
+package, Windows only) and writes them to a DegenView push source, where they are charted as
+`CUSTOM:<NAME>` symbols. DegenView and the terminal must run on the same computer: the push
+API listens on 127.0.0.1 only.
+
+    set DEGENVIEW_TOKEN=dvpush_...
+    python degenview_mt5.py --server-time ny-close --symbols EURUSD,XAUUSD
+
+Everything here is standard library except the terminal bindings, which are imported only when
+a terminal is opened, so the logic runs (and is tested) anywhere.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import dataclasses
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+__version__ = "0.1.0"
+
+DEFAULT_URL = "http://127.0.0.1:8766"
+# The API takes 10,000 observations a request; this keeps a request well under its 4 MiB.
+BATCH = 5000
+# Bars re-sent behind the newest one DegenView holds, so a half-finished bar is completed.
+OVERLAP_BARS = 3
+# What a terminal that is still downloading history is given to answer, in seconds.
+HISTORY_WAIT = 20.0
+
+
+# ---------------------------------------------------------------------------------------------
+# Server time
+# ---------------------------------------------------------------------------------------------
+
+
+def _sunday(year: int, month: int, which: int) -> int:
+    """The day of the month of the `which`-th Sunday (1-based), or the last one for -1."""
+    days = [week[calendar.SUNDAY] for week in calendar.monthcalendar(year, month) if week[calendar.SUNDAY]]
+    return days[-1] if which < 0 else days[which - 1]
+
+
+def _utc(year: int, month: int, day: int, hour: int) -> int:
+    return calendar.timegm((year, month, day, hour, 0, 0))
+
+
+class TimeRule:
+    """How a broker's server clock relates to UTC.
+
+    MetaTrader 5 stamps every bar with the broker's server time as if it were UTC. Brokers differ
+    in what that clock is, and nothing in the terminal says which, so it is stated by the user:
+
+    - `utc`: server time is UTC.
+    - `ny-close`: GMT+2, GMT+3 while the US is on daylight saving time (a New York close at 17:00
+      is midnight). Most forex brokers.
+    - `eu`: GMT+2, GMT+3 while Europe is on daylight saving time (EET/EEST).
+    - `us:+N` and `eu:+N`: GMT+N, one hour more while the US or Europe is on daylight saving.
+    - `+N`, `-N`: GMT+N all year; N may be fractional.
+    """
+
+    def __init__(self, spec: str, standard_hours: float, daylight: Optional[str]) -> None:
+        self.spec = spec
+        self.standard = int(round(standard_hours * 3600))
+        self.daylight = daylight
+
+    @classmethod
+    def parse(cls, text: str) -> "TimeRule":
+        spec = text.strip().lower()
+        if spec == "utc":
+            return cls(spec, 0, None)
+        if spec == "ny-close":
+            return cls(spec, 2, "us")
+        if spec == "eu":
+            return cls(spec, 2, "eu")
+        zoned = re.fullmatch(r"(us|eu):([+-]?\d+(?:\.\d+)?)", spec)
+        if zoned:
+            return cls(spec, float(zoned.group(2)), zoned.group(1))
+        if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", spec):
+            return cls(spec, float(spec), None)
+        raise ValueError(
+            f"unknown server time {text!r}: use utc, ny-close, eu, us:+N, eu:+N or a fixed +N"
+        )
+
+    def _in_daylight(self, utc_s: int) -> bool:
+        year = dt.datetime.fromtimestamp(utc_s, dt.timezone.utc).year
+        if self.daylight == "us":
+            # 02:00 New York: 07:00 UTC going in, 06:00 UTC coming out.
+            begin = _utc(year, 3, _sunday(year, 3, 2), 7)
+            end = _utc(year, 11, _sunday(year, 11, 1), 6)
+        elif self.daylight == "eu":
+            begin = _utc(year, 3, _sunday(year, 3, -1), 1)
+            end = _utc(year, 10, _sunday(year, 10, -1), 1)
+        else:
+            return False
+        return begin <= utc_s < end
+
+    def offset_at_utc(self, utc_s: int) -> int:
+        """Seconds the server clock is ahead of UTC at a moment given in UTC."""
+        return self.standard + (3600 if self._in_daylight(utc_s) else 0)
+
+    def to_utc(self, server_s: int) -> int:
+        """UTC seconds for a server timestamp. An hour a clock change repeats is read as the
+        first, and one it skips as standard time; bars are not made then (markets are shut)."""
+        for offset in sorted({self.standard, self.standard + 3600} if self.daylight else {self.standard}):
+            utc_s = server_s - offset
+            if self.offset_at_utc(utc_s) == offset:
+                return utc_s
+        return server_s - self.standard
+
+    def to_server(self, utc_s: int) -> int:
+        return utc_s + self.offset_at_utc(utc_s)
+
+
+# ---------------------------------------------------------------------------------------------
+# Names and timeframes
+# ---------------------------------------------------------------------------------------------
+
+CODE = re.compile(r"[A-Z0-9_]{1,32}")
+
+
+def dv_code(broker_name: str, prefix: str = "", overrides: Optional[Dict[str, str]] = None) -> str:
+    """The DegenView code of a broker's symbol: `EURUSD.r` is `EURUSD_R`, `#AAPL` is `AAPL`.
+
+    Codes are letters, digits and underscores, at most 32, and are identity: charts, alerts and
+    scripts keep them, so the same name always gives the same code."""
+    if overrides and broker_name in overrides:
+        code = overrides[broker_name]
+    else:
+        code = prefix + re.sub(r"[^A-Za-z0-9]+", "_", broker_name).strip("_")
+    code = code.upper()
+    if not CODE.fullmatch(code):
+        raise ValueError(
+            f"{broker_name!r} cannot be named {code!r}: a code is 1 to 32 letters, digits or _; "
+            "name it with --map"
+        )
+    return code
+
+
+# MetaTrader name -> DegenView candle length. Only lengths DegenView builds longer candles from
+# matter, so M1 serves every chart; the rest are for markets whose history is only kept coarse.
+TIMEFRAMES: Dict[str, str] = {
+    **{f"M{n}": f"{n}m" for n in (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30)},
+    **{f"H{n}": f"{n}h" for n in (1, 2, 3, 4, 6, 8, 12)},
+    "D1": "1D",
+    "W1": "1W",
+    "MN1": "1M",
+}
+
+
+# ---------------------------------------------------------------------------------------------
+# The terminal
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Bar:
+    """One bar as the terminal gives it: the open time in server seconds."""
+
+    time: int
+    open: float
+    high: float
+    low: float
+    close: float
+    tick_volume: float
+    real_volume: float
+
+
+@dataclasses.dataclass(frozen=True)
+class SymbolInfo:
+    name: str
+    description: str
+    path: str
+    digits: int
+    tick_size: float
+    currency: str
+
+
+class Terminal:
+    """What the bridge needs from MetaTrader 5. [`Mt5Terminal`] is the real one."""
+
+    def market_watch(self) -> List[str]:
+        raise NotImplementedError
+
+    def symbol(self, name: str) -> Optional[SymbolInfo]:
+        raise NotImplementedError
+
+    def last_tick_time(self, name: str) -> Optional[int]:
+        """The server time of the symbol's newest tick, if it has one."""
+        raise NotImplementedError
+
+    def newest(self, name: str, timeframe: str, count: int) -> List[Bar]:
+        """The newest `count` bars, oldest first."""
+        raise NotImplementedError
+
+    def since(self, name: str, timeframe: str, from_server_s: int) -> List[Bar]:
+        """The bars opening at or after `from_server_s`, oldest first."""
+        raise NotImplementedError
+
+
+class Mt5Terminal(Terminal):
+    """The `MetaTrader5` package. It talks to a terminal on this computer."""
+
+    def __init__(self, path: Optional[str] = None) -> None:
+        try:
+            import MetaTrader5 as mt5  # type: ignore[import-not-found]
+        except ImportError:
+            raise SystemExit(
+                "The MetaTrader5 package is not installed (it exists for Windows only):\n"
+                "    pip install MetaTrader5"
+            )
+        self.mt5 = mt5
+        if not (mt5.initialize(path) if path else mt5.initialize()):
+            raise SystemExit(f"Cannot reach the MetaTrader 5 terminal: {mt5.last_error()}. "
+                             "Start it, log in to an account and try again.")
+
+    def close(self) -> None:
+        self.mt5.shutdown()
+
+    def _timeframe(self, name: str) -> int:
+        return getattr(self.mt5, f"TIMEFRAME_{name}")
+
+    def market_watch(self) -> List[str]:
+        return [s.name for s in (self.mt5.symbols_get() or []) if s.visible]
+
+    def symbol(self, name: str) -> Optional[SymbolInfo]:
+        if not self.mt5.symbol_select(name, True):
+            return None
+        info = self.mt5.symbol_info(name)
+        if info is None:
+            return None
+        return SymbolInfo(
+            name=info.name,
+            description=info.description,
+            path=info.path,
+            digits=info.digits,
+            tick_size=info.trade_tick_size or info.point,
+            currency=info.currency_profit,
+        )
+
+    def last_tick_time(self, name: str) -> Optional[int]:
+        tick = self.mt5.symbol_info_tick(name)
+        return int(tick.time) if tick else None
+
+    @staticmethod
+    def _bars(rows) -> List[Bar]:
+        if rows is None:
+            return []
+        return [
+            Bar(int(r["time"]), float(r["open"]), float(r["high"]), float(r["low"]),
+                float(r["close"]), float(r["tick_volume"]), float(r["real_volume"]))
+            for r in rows
+        ]
+
+    def _wait_for(self, fetch: Callable[[], object]) -> List[Bar]:
+        """A symbol never opened has no history until the terminal has downloaded it: ask again."""
+        deadline = time.monotonic() + HISTORY_WAIT
+        while True:
+            bars = self._bars(fetch())
+            if bars or time.monotonic() >= deadline:
+                return bars
+            time.sleep(0.5)
+
+    def newest(self, name: str, timeframe: str, count: int) -> List[Bar]:
+        tf = self._timeframe(timeframe)
+        return self._wait_for(lambda: self.mt5.copy_rates_from_pos(name, tf, 0, count))
+
+    def since(self, name: str, timeframe: str, from_server_s: int) -> List[Bar]:
+        # Plain integers, never datetimes: the package converts those with the computer's time
+        # zone, and the bars carry server time.
+        tf = self._timeframe(timeframe)
+        # Server clocks run at most 14 hours ahead of UTC: two days past now takes in every bar.
+        until = int(time.time()) + 2 * 24 * 3600
+        return self._wait_for(lambda: self.mt5.copy_rates_range(name, tf, from_server_s, until))
+
+
+# ---------------------------------------------------------------------------------------------
+# DegenView
+# ---------------------------------------------------------------------------------------------
+
+
+class Unreachable(Exception):
+    """DegenView is not listening: closed, or the push source is switched off."""
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str, details: object = None) -> None:
+        super().__init__(f"{status} {code}: {message}")
+        self.status = status
+        self.code = code
+        self.message = message
+        self.details = details
+
+
+class Client:
+    def __init__(self, url: str, token: str, timeout: float = 30.0) -> None:
+        self.url = url.rstrip("/")
+        self.token = token
+        self.timeout = timeout
+
+    def call(self, method: str, path: str, body: Optional[dict] = None) -> dict:
+        data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
+        for _ in range(8):
+            request = urllib.request.Request(
+                self.url + path,
+                data=data,
+                method=method,
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": f"degenview-mt5-bridge/{__version__}",
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as answer:
+                    return json.loads(answer.read() or b"{}")
+            except urllib.error.HTTPError as error:
+                raw = error.read()
+                if error.code == 429:
+                    time.sleep(max(1, int(error.headers.get("Retry-After", "1"))))
+                    continue
+                try:
+                    detail = json.loads(raw)["error"]
+                    raise ApiError(error.code, detail.get("code", ""), detail.get("message", ""),
+                                   detail.get("details")) from None
+                except (ValueError, KeyError, AttributeError):
+                    raise ApiError(error.code, "", raw.decode(errors="replace")[:200]) from None
+            except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as error:
+                raise Unreachable(str(getattr(error, "reason", error))) from None
+        raise ApiError(429, "rate_limited", "DegenView kept asking to wait")
+
+
+# ---------------------------------------------------------------------------------------------
+# The bridge
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class Series:
+    broker_name: str
+    code: str
+    info: SymbolInfo
+    synced: bool = False
+    last_sent: Optional[Bar] = None
+
+
+class Bridge:
+    def __init__(
+        self,
+        terminal: Terminal,
+        client: Client,
+        rule: TimeRule,
+        timeframe: str = "M1",
+        history_bars: int = 50_000,
+        volume: str = "tick",
+        prefix: str = "",
+        overrides: Optional[Dict[str, str]] = None,
+        log: Callable[[str], None] = print,
+    ) -> None:
+        if timeframe not in TIMEFRAMES:
+            raise ValueError(f"unknown timeframe {timeframe}: {', '.join(TIMEFRAMES)}")
+        self.terminal = terminal
+        self.client = client
+        self.rule = rule
+        self.timeframe = timeframe
+        self.history_bars = history_bars
+        self.volume = volume
+        self.prefix = prefix
+        self.overrides = overrides or {}
+        self.log = log
+        self.series: List[Series] = []
+
+    # -- setup ------------------------------------------------------------------------------
+
+    def add_symbols(self, names: Iterable[str]) -> None:
+        taken: Dict[str, str] = {s.code: s.broker_name for s in self.series}
+        for name in names:
+            if any(s.broker_name == name for s in self.series):
+                continue
+            info = self.terminal.symbol(name)
+            if info is None:
+                self.log(f"skipped {name}: the terminal does not have this symbol")
+                continue
+            try:
+                code = dv_code(name, self.prefix, self.overrides)
+            except ValueError as error:
+                self.log(f"skipped {name}: {error}")
+                continue
+            if code in taken:
+                self.log(f"skipped {name}: {taken[code]} is already {code}; name one with --map")
+                continue
+            taken[code] = name
+            self.series.append(Series(name, code, info))
+
+    def check_clock(self) -> Optional[str]:
+        """A warning when a live tick says the server clock is not what the rule says. Only a
+        guess while the market is open: a stale tick (a weekend) reads as a different clock."""
+        for series in self.series:
+            tick = self.terminal.last_tick_time(series.broker_name)
+            if tick is None:
+                continue
+            now = int(time.time())
+            expected = self.rule.offset_at_utc(now)
+            measured = tick - now
+            if abs(measured) > 14 * 3600:
+                continue
+            if abs(measured - expected) >= 1800:
+                return (
+                    f"{series.broker_name}'s newest tick is {measured / 3600:+.1f} h from UTC but "
+                    f"--server-time {self.rule.spec} says {expected / 3600:+.1f} h. If the market is "
+                    "open, every bar is shifted: check the rule (see the README)."
+                )
+            return None
+        return None
+
+    # -- sending ----------------------------------------------------------------------------
+
+    def _definition(self, series: Series) -> dict:
+        info = series.info
+        forex = info.path.lower().startswith("forex")
+        definition: Dict[str, object] = {
+            "kind": "candles",
+            "resolution": TIMEFRAMES[self.timeframe],
+            "name": (info.description or series.broker_name)[:80],
+            "description": f"{series.broker_name} from MetaTrader 5",
+            "class": "price",
+            "calendar": "forex" if forex else "continuous",
+            "decimals": info.digits,
+            "has_volume": True,
+        }
+        if info.tick_size > 0:
+            definition["min_tick"] = info.tick_size
+        if info.currency:
+            definition["currency"] = info.currency
+        return definition
+
+    def _observation(self, bar: Bar) -> dict:
+        volume = bar.real_volume if self.volume == "real" else bar.tick_volume
+        return {
+            "time": self.rule.to_utc(bar.time) * 1000,
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "volume": volume,
+        }
+
+    def _send(self, series: Series, bars: Sequence[Bar]) -> None:
+        for start in range(0, len(bars), BATCH):
+            chunk = bars[start:start + BATCH]
+            self.client.call("POST", "/v1/observations", {
+                "symbol": series.code,
+                "observations": [self._observation(bar) for bar in chunk],
+            })
+        if bars:
+            series.last_sent = bars[-1]
+
+    def sync(self, series: Series) -> None:
+        """Registers the series and brings DegenView level with the terminal: the whole history
+        the first time, afterwards what is missing (a few bars back, to finish a half-finished one)."""
+        self.client.call("PUT", f"/v1/symbols/{series.code}", self._definition(series))
+        held = self.client.call("GET", f"/v1/symbols/{series.code}/availability")
+        last_ms = held.get("last")
+        if held.get("count") and last_ms is not None:
+            step = _timeframe_seconds(self.timeframe)
+            from_server = self.rule.to_server(last_ms // 1000) - OVERLAP_BARS * step
+            bars = self.terminal.since(series.broker_name, self.timeframe, from_server)
+            what = f"{len(bars)} bars since {_stamp(last_ms // 1000)}"
+        else:
+            bars = self.terminal.newest(series.broker_name, self.timeframe, self.history_bars)
+            what = f"{len(bars)} bars of history"
+        self._send(series, bars)
+        series.synced = True
+        self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {what}")
+
+    def poll(self, series: Series) -> int:
+        """Sends what the terminal has that DegenView may not: the forming bar and any new one."""
+        if series.last_sent is None:
+            bars = self.terminal.newest(series.broker_name, self.timeframe, OVERLAP_BARS)
+        else:
+            bars = self.terminal.since(series.broker_name, self.timeframe, series.last_sent.time)
+        if not bars or (len(bars) == 1 and bars[0] == series.last_sent):
+            return 0
+        self._send(series, bars)
+        return len(bars)
+
+    def step(self) -> None:
+        for series in self.series:
+            if not series.synced:
+                self.sync(series)
+            else:
+                self.poll(series)
+
+    def run(self, interval: float, once: bool = False,
+            sleep: Callable[[float], None] = time.sleep,
+            keep_going: Callable[[], bool] = lambda: True) -> None:
+        waited = 1.0
+        down = False
+        while keep_going():
+            try:
+                self.step()
+                if down:
+                    self.log("DegenView is back")
+                down = False
+                waited = 1.0
+                if once:
+                    return
+                sleep(interval)
+            except Unreachable as error:
+                if once:
+                    raise SystemExit(f"DegenView is not listening at {self.client.url}: {error}")
+                if not down:
+                    self.log(f"DegenView is not reachable ({error}); trying again")
+                down = True
+                for series in self.series:
+                    series.synced = False
+                sleep(waited)
+                waited = min(waited * 2, 30.0)
+
+
+def _timeframe_seconds(name: str) -> int:
+    unit, count = re.fullmatch(r"(MN|[MHDW])(\d+)", name).groups()  # type: ignore[union-attr]
+    return int(count) * {"M": 60, "H": 3600, "D": 86400, "W": 7 * 86400, "MN": 30 * 86400}[unit]
+
+
+def _stamp(utc_s: int) -> str:
+    return dt.datetime.fromtimestamp(utc_s, dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+# ---------------------------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------------------------
+
+
+def _mapping(items: Sequence[str]) -> Dict[str, str]:
+    mapping = {}
+    for item in items:
+        name, separator, code = item.partition("=")
+        if not separator or not name or not code:
+            raise SystemExit(f"--map takes BROKERNAME=CODE, not {item!r}")
+        mapping[name] = code
+    return mapping
+
+
+def _token(arguments: argparse.Namespace) -> str:
+    if arguments.token_file:
+        with open(arguments.token_file, encoding="utf-8") as handle:
+            token = handle.read().strip()
+    else:
+        token = os.environ.get("DEGENVIEW_TOKEN", "").strip()
+    if not token:
+        raise SystemExit(
+            "No push token. Set DEGENVIEW_TOKEN, or give --token-file. The token is shown once "
+            "in DegenView, under Settings > Data Sources, when the push source is created."
+        )
+    return token
+
+
+def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="degenview_mt5",
+        description="Sends MetaTrader 5 candles to a DegenView push source.",
+    )
+    parser.add_argument("--server-time", required=True, metavar="RULE",
+                        help="the broker's server clock: ny-close, eu, utc, us:+N, eu:+N or +N "
+                             "(there is no default: a wrong one shifts every bar)")
+    parser.add_argument("--symbols", metavar="A,B", help="broker symbols to send (default: the "
+                        "terminal's Market Watch)")
+    parser.add_argument("--timeframe", default="M1", choices=sorted(TIMEFRAMES, key=list(TIMEFRAMES).index),
+                        help="candle length to send (default M1; DegenView builds longer ones)")
+    parser.add_argument("--history-bars", type=int, default=50_000,
+                        help="bars of history sent the first time (default 50000)")
+    parser.add_argument("--volume", choices=("tick", "real"), default="tick",
+                        help="which volume to send (default tick: forex has no real volume)")
+    parser.add_argument("--prefix", default="", help="put in front of every code, e.g. MT5_")
+    parser.add_argument("--map", action="append", default=[], metavar="NAME=CODE",
+                        help="name a symbol yourself, e.g. XAUUSD.r=GOLD (repeatable)")
+    parser.add_argument("--url", default=os.environ.get("DEGENVIEW_URL", DEFAULT_URL),
+                        help=f"the push source's address (default {DEFAULT_URL})")
+    parser.add_argument("--token-file", help="a file holding the push token")
+    parser.add_argument("--terminal-path", help="path to terminal64.exe, when more than one is installed")
+    parser.add_argument("--interval", type=float, default=1.0, help="seconds between polls (default 1)")
+    parser.add_argument("--once", action="store_true", help="send what is missing and stop")
+    parser.add_argument("--version", action="version", version=__version__)
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    arguments = parse_arguments(argv)
+    try:
+        rule = TimeRule.parse(arguments.server_time)
+    except ValueError as error:
+        raise SystemExit(str(error))
+    token = _token(arguments)
+    overrides = _mapping(arguments.map)
+    terminal = Mt5Terminal(arguments.terminal_path)
+    try:
+        bridge = Bridge(
+            terminal, Client(arguments.url, token), rule, arguments.timeframe,
+            arguments.history_bars, arguments.volume, arguments.prefix, overrides,
+            log=lambda line: print(f"{time.strftime('%H:%M:%S')} {line}", flush=True),
+        )
+        names = ([s.strip() for s in arguments.symbols.split(",") if s.strip()]
+                 if arguments.symbols else terminal.market_watch())
+        if not names:
+            raise SystemExit("No symbols: show some in the terminal's Market Watch or give --symbols.")
+        bridge.add_symbols(names)
+        if not bridge.series:
+            raise SystemExit("None of the symbols could be sent.")
+        warning = bridge.check_clock()
+        if warning:
+            print(f"WARNING: {warning}", file=sys.stderr, flush=True)
+        try:
+            bridge.run(arguments.interval, arguments.once)
+        except ApiError as error:
+            if error.status == 401:
+                raise SystemExit("DegenView refused the token. Check it, or make a new one in "
+                                 "Settings > Data Sources > the push source > New token.")
+            if error.status == 403 and error.code in ("forbidden", "source_disabled"):
+                raise SystemExit(f"DegenView refused: {error.message}. The push source needs "
+                                 "\"add and describe symbols\" switched on, and to be enabled.")
+            raise SystemExit(str(error))
+        except KeyboardInterrupt:
+            pass
+    finally:
+        close = getattr(terminal, "close", None)
+        if close:
+            close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
