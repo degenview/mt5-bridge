@@ -213,10 +213,10 @@ class Mt5Terminal(Terminal):
     def __init__(self, path: Optional[str] = None) -> None:
         try:
             import MetaTrader5 as mt5  # type: ignore[import-not-found]
-        except ImportError:
+        except ImportError as error:
             raise BridgeError(
-                "The MetaTrader5 package is not installed (it exists for Windows only):\n"
-                "    pip install MetaTrader5"
+                f"The MetaTrader5 package could not be loaded ({error}). It exists for Windows "
+                "only; from a command line: pip install MetaTrader5"
             )
         self.mt5 = mt5
         # A terminal that never answers must end in an error, not hang: 30 s, not the default 60.
