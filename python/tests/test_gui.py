@@ -72,17 +72,24 @@ class ConversionTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    @staticmethod
+    def last(worker):
+        items = []
+        while not worker.lines.empty():
+            items.append(worker.lines.get_nowait())
+        return items[-1]
+
     def test_a_problem_ends_the_run_in_words(self):
         with mock.patch.object(core, "Mt5Terminal", side_effect=core.BridgeError("Start MetaTrader first.")):
             worker = gui.Worker(gui.to_settings(dict(gui.DEFAULTS, token="dvpush_x")))
             worker.run()
-        self.assertEqual(worker.lines.get_nowait(), ("done", "Start MetaTrader first."))
+        self.assertEqual(self.last(worker), ("done", "Start MetaTrader first."))
 
     def test_a_bug_is_reported_not_swallowed(self):
         with mock.patch.object(core, "Mt5Terminal", side_effect=RuntimeError("boom")):
             worker = gui.Worker(gui.to_settings(dict(gui.DEFAULTS, token="dvpush_x")))
             worker.run()
-        kind, message = worker.lines.get_nowait()
+        kind, message = self.last(worker)
         self.assertEqual(kind, "done")
         self.assertIn("boom", message)
 
