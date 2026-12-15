@@ -37,9 +37,14 @@ It reads the clock from a live price when the market is open ("Detect automatica
 log (`bridge.log`) are kept in `%APPDATA%\DegenViewMT5Bridge`; with a token saved, it starts sending
 when you open it. Windows may warn that the app is from an unknown publisher: it is not code-signed.
 
-Status: built in CI from hash-pinned dependencies, and CI proves it can load the `MetaTrader5` package.
-Run in a Windows VM against a terminal with no account it reached the terminal's API but got
-`IPC timeout`; it has not yet been seen sending bars from a logged-in terminal.
+Status: built in CI from hash-pinned dependencies; CI proves it can load the `MetaTrader5` package.
+Run in a Windows VM against a logged-in MetaQuotes demo account it detected the clock, registered 13
+symbols, sent 50,000 M1 bars each, and kept the forming bar current; the last bar matched UTC now.
+Not yet tried: a real broker account, and the app against DegenView itself (only against its push-API
+code). Leave the *terminal64.exe* field empty unless you run several terminals: naming the path of a
+terminal that is already running made MetaTrader's API time out in that test.
+
+Releases: pushing a `v*` tag builds the exe and drafts a GitHub release with its SHA-256.
 
 ## Requirements
 

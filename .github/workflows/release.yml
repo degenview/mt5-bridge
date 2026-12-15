@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r python/requirements-build.txt
+      - run: python -m unittest discover -s python/tests -v
+      - name: Build
+        run: >
+          pyinstaller --onefile --windowed --noconfirm --name DegenViewMT5Bridge
+          --paths python --collect-all numpy --collect-all MetaTrader5 python/degenview_mt5_gui.py
+      - name: Check the build
+        shell: pwsh
+        run: |
+          Start-Process dist/DegenViewMT5Bridge.exe -ArgumentList "--check", "$PWD/check.txt" -Wait
+          Get-Content check.txt
+          if (-not (Select-String -Path check.txt -Pattern "^ok")) { throw "the exe cannot load MetaTrader5" }
+      - name: Draft the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $hash = (Get-FileHash dist/DegenViewMT5Bridge.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  DegenViewMT5Bridge.exe" | Set-Content dist/DegenViewMT5Bridge.exe.sha256
+          gh release create $env:TAG dist/DegenViewMT5Bridge.exe dist/DegenViewMT5Bridge.exe.sha256 --draft --generate-notes --title $env:TAG
