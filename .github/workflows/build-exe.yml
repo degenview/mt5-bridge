@@ -23,7 +23,7 @@ jobs:
       - name: Build
         run: >
           pyinstaller --onefile --windowed --noconfirm --name DegenViewMT5Bridge
-          --paths python --collect-submodules MetaTrader5 python/degenview_mt5_gui.py
+          --paths python --collect-all numpy --collect-all MetaTrader5 python/degenview_mt5_gui.py
       - name: Check the build
         shell: pwsh
         run: |
