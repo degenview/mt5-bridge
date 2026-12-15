@@ -18,8 +18,11 @@ Both do the same: register each symbol in DegenView, send the history the first 
 forming bar current. Send M1 and DegenView builds every longer timeframe from it.
 
 > **Status.** The Python script is tested against a stand-in for the push API
-> (`python -m unittest discover -s python/tests`). The Expert Advisor is written but has not yet been
-> compiled or run in a terminal: treat it as untested.
+> (`python -m unittest discover -s python/tests`). The Expert Advisor compiles without warnings and
+> was run in MetaTrader 5 (Windows) against DegenView's own push-API code: it registered two symbols,
+> sent 50,000 M1 bars each, and after a terminal restart sent only the overlap. Not yet tried: live
+> ticks from a broker account, the real DegenView window, and the Python script against the
+> `MetaTrader5` package.
 
 ## Requirements
 

@@ -37,7 +37,8 @@ input string          InpMap           = "";    // Own names: XAUUSD.r=GOLD,US30
 input int             InpPollMs        = 1000;  // Milliseconds between polls
 
 //--- limits and constants
-#define BATCH_BARS    5000   // the API takes 10,000 observations a request
+#define BATCH_BARS    1000   // bars a request: the API takes 10,000, and a long text is slow to build
+#define TICK_BUDGET_MS 400   // the most one timer event spends sending history
 #define OVERLAP_BARS  3      // bars re-sent behind DegenView's newest, to finish a half-finished one
 #define REQUEST_MS    15000
 #define MAX_RETRY_MS  30000
@@ -54,6 +55,9 @@ struct Series
   };
 
 Series g_series[];
+MqlRates g_pending[];      // history being sent, oldest first
+int    g_pending_at   = 0; // the next bar of g_pending to send
+int    g_pending_for  = -1; // the series g_pending belongs to, or -1
 long   g_step_ms     = 60000;   // candle length in milliseconds, for the overlap
 bool   g_stopped     = false;   // the token was refused: nothing more to try
 bool   g_down        = false;   // DegenView was not reachable
@@ -333,39 +337,47 @@ string Observation(const string broker, const MqlRates &bar)
           ",\"volume\":" + DoubleToString(volume, 0) + "}";
   }
 
-enum Outcome { SENT, UNREACHABLE, REFUSED };
+enum Outcome { SENT, UNREACHABLE, REFUSED, WAITING };
 
-// Sends bars[from..to); marks `series` with the newest on success.
+// Sends bars[from..to) in one request.
+Outcome SendBatch(const Series &series, const MqlRates &bars[], const int from, const int to)
+  {
+   string body = "{\"symbol\":\"" + series.code + "\",\"observations\":[";
+   for(int i = from; i < to; i++)
+     {
+      if(i > from)
+         body += ",";
+      body += Observation(series.broker, bars[i]);
+     }
+   body += "]}";
+   int status;
+   string answer;
+   if(!Call("POST", "/v1/observations", body, status, answer))
+      return UNREACHABLE;
+   if(status == 401)
+     {
+      g_stopped = true;
+      Alert("DegenViewBridge: DegenView refused the token. Check it in the EA's inputs.");
+      return REFUSED;
+     }
+   if(status == 429)
+      return UNREACHABLE;   // wait and ask again
+   if(status != 200)
+     {
+      Print("DegenViewBridge: ", series.broker, " refused: ", status, " ", answer);
+      return REFUSED;
+     }
+   return SENT;
+  }
+
+// Sends all of bars[], batch by batch, and notes the newest as sent. For a few bars only.
 Outcome SendBars(Series &series, const MqlRates &bars[], const int total)
   {
    for(int start = 0; start < total; start += BATCH_BARS)
      {
-      int end = MathMin(start + BATCH_BARS, total);
-      string body = "{\"symbol\":\"" + series.code + "\",\"observations\":[";
-      for(int i = start; i < end; i++)
-        {
-         if(i > start)
-            body += ",";
-         body += Observation(series.broker, bars[i]);
-        }
-      body += "]}";
-      int status;
-      string answer;
-      if(!Call("POST", "/v1/observations", body, status, answer))
-         return UNREACHABLE;
-      if(status == 401)
-        {
-         g_stopped = true;
-         Alert("DegenViewBridge: DegenView refused the token. Check it in the EA's inputs.");
-         return REFUSED;
-        }
-      if(status == 429)
-         return UNREACHABLE;   // wait and ask again
-      if(status != 200)
-        {
-         Print("DegenViewBridge: ", series.broker, " refused: ", status, " ", answer);
-         return REFUSED;
-        }
+      Outcome outcome = SendBatch(series, bars, start, MathMin(start + BATCH_BARS, total));
+      if(outcome != SENT)
+         return outcome;
      }
    if(total > 0)
      {
@@ -398,9 +410,11 @@ string Definition(const Series &series)
    return json + "}";
   }
 
-// Registers the series and brings DegenView level with the terminal.
-Outcome Sync(Series &series)
+// Registers the series and loads what DegenView is missing into g_pending, to be sent a few
+// batches at a time. WAITING: the terminal has not loaded this symbol's history yet.
+Outcome Sync(const int index)
   {
+   Series series = g_series[index];
    int status;
    string answer;
    if(!Call("PUT", "/v1/symbols/" + series.code, Definition(series), status, answer))
@@ -419,32 +433,60 @@ Outcome Sync(Series &series)
    if(!Call("GET", "/v1/symbols/" + series.code + "/availability", "", status, answer))
       return UNREACHABLE;
    if(status != 200)
+     {
+      Print("DegenViewBridge: ", series.broker, " availability: ", status, " ", answer);
       return REFUSED;
+     }
 
-   MqlRates bars[];
-   ArraySetAsSeries(bars, false);   // oldest first
+   ArraySetAsSeries(g_pending, false);   // oldest first
    long count = JsonInt(answer, "count", 0);
    long last_ms = JsonInt(answer, "last", -1);
    int got;
    if(count > 0 && last_ms >= 0)
      {
       datetime from = ToServer((datetime)(last_ms / 1000)) - (datetime)(OVERLAP_BARS * (g_step_ms / 1000));
-      got = CopyRates(series.broker, InpTimeframe, from, TimeTradeServer() + 2 * 86400, bars);
+      got = CopyRates(series.broker, InpTimeframe, from, TimeTradeServer() + 2 * 86400, g_pending);
      }
    else
-      got = CopyRates(series.broker, InpTimeframe, 0, InpHistoryBars, bars);
+      got = CopyRates(series.broker, InpTimeframe, 0, InpHistoryBars, g_pending);
    if(got <= 0)
+      return WAITING;   // the terminal downloads history for a symbol it has not opened
+   g_pending_at = 0;
+   g_pending_for = index;
+   PrintFormat("DegenViewBridge: %s -> CUSTOM:%s, sending %d bars", series.broker, series.code, got);
+   return SENT;
+  }
+
+// Sends the next batches of the history being loaded, for at most TICK_BUDGET_MS.
+Outcome Drain()
+  {
+   int total = ArraySize(g_pending);
+   uint started = GetTickCount();
+   while(g_pending_at < total)
      {
-      // The terminal downloads history for a symbol it has not opened: ask again next time.
-      return UNREACHABLE;
+      int to = MathMin(g_pending_at + BATCH_BARS, total);
+      Outcome outcome = SendBatch(g_series[g_pending_for], g_pending, g_pending_at, to);
+      if(outcome != SENT)
+         return outcome;
+      g_pending_at = to;
+      if(GetTickCount() - started > TICK_BUDGET_MS)
+         break;
      }
-   Outcome sent = SendBars(series, bars, got);
-   if(sent == SENT)
+   if(g_pending_at >= total)
      {
-      series.synced = true;
-      PrintFormat("DegenViewBridge: %s -> CUSTOM:%s, %d bars", series.broker, series.code, got);
+      int index = g_pending_for;
+      if(total > 0)
+        {
+         g_series[index].last_sent = g_pending[total - 1];
+         g_series[index].have_sent = true;
+        }
+      g_series[index].synced = true;
+      PrintFormat("DegenViewBridge: %s sent, %d bars", g_series[index].broker, total);
+      ArrayFree(g_pending);
+      g_pending_at = 0;
+      g_pending_for = -1;
      }
-   return sent;
+   return SENT;
   }
 
 // Sends the forming bar when it moved, and any new one.
@@ -576,32 +618,42 @@ void OnTimer()
       return;
 
    bool unreachable = false;
-   int synced = 0;
-   // Registering and catching up is slow: one series each time, so the terminal stays responsive.
-   bool did_sync = false;
-   for(int i = 0; i < ArraySize(g_series) && !g_stopped; i++)
+   Outcome outcome = SENT;
+
+   if(g_pending_for >= 0)
+      outcome = Drain();
+   else
      {
-      Outcome outcome;
-      if(g_series[i].failed)
-         continue;
-      if(!g_series[i].synced)
+      // Registering and loading history is slow: one series at a time.
+      for(int i = 0; i < ArraySize(g_series); i++)
         {
-         if(did_sync)
+         if(g_series[i].synced || g_series[i].failed)
             continue;
-         did_sync = true;
-         outcome = Sync(g_series[i]);
-        }
-      else
-        {
-         outcome = Poll(g_series[i]);
-         synced++;
-        }
-      if(outcome == REFUSED)
-         g_series[i].failed = true;
-      if(outcome == UNREACHABLE)
-        {
-         unreachable = true;
+         outcome = Sync(i);
+         if(outcome == REFUSED)
+            g_series[i].failed = true;
          break;
+        }
+     }
+   if(outcome == UNREACHABLE)
+      unreachable = true;
+
+   int synced = 0;
+   if(!unreachable)
+     {
+      for(int i = 0; i < ArraySize(g_series) && !g_stopped; i++)
+        {
+         if(!g_series[i].synced || g_series[i].failed)
+            continue;
+         Outcome polled = Poll(g_series[i]);
+         if(polled == REFUSED)
+            g_series[i].failed = true;
+         if(polled == UNREACHABLE)
+           {
+            unreachable = true;
+            break;
+           }
+         synced++;
         }
      }
 
@@ -610,10 +662,12 @@ void OnTimer()
       if(!g_down)
          Print("DegenViewBridge: DegenView is not answering; trying again");
       g_down = true;
-      // Everything is sent again when it is back: repeats change nothing.
+      // Everything is checked against DegenView again when it is back: repeats change nothing.
       for(int i = 0; i < ArraySize(g_series); i++)
-         if(g_series[i].have_sent)
-            g_series[i].synced = false;
+         g_series[i].synced = false;
+      ArrayFree(g_pending);
+      g_pending_at = 0;
+      g_pending_for = -1;
       g_retry_at = GetTickCount() + g_retry_ms;
       g_retry_ms = MathMin(g_retry_ms * 2, MAX_RETRY_MS);
       Status("DegenView is not answering");
