@@ -30,8 +30,8 @@ The easiest way. No Python, no files to copy into MetaTrader, no URL to allow in
 
 1. In DegenView, open Settings ▸ Data Sources, add a push source and copy its token.
 2. Start MetaTrader 5 and log in to your account (a demo account works).
-3. Run `DegenViewMT5Bridge.exe` (from the latest build of the *Build Windows app* workflow, or a
-   release once there is one), paste the token and press Start.
+3. Run `DegenViewMT5Bridge.exe` (from the latest release, or from the
+   *Build Windows app* workflow), paste the token and press Start.
 
 It reads the clock from a live price when the market is open ("Detect automatically"). Settings and a
 log (`bridge.log`) are kept in `%APPDATA%\DegenViewMT5Bridge`; with a token saved, it starts sending
