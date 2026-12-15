@@ -10,7 +10,7 @@ do it, both using DegenView's push API (Settings ▸ Data Sources ▸ Add a push
 | | Expert Advisor | Python script |
 | --- | --- | --- |
 | File | `mql5/DegenViewBridge.mq5` | `python/degenview_mt5.py` |
-| Needs | Nothing but the terminal | Python 3.9+ and `pip install MetaTrader5` |
+| Needs | Nothing but the terminal | Python 3.10+ and `pip install MetaTrader5` |
 | Runs | Inside the terminal, on one chart | Beside it, in a console |
 | Good for | Most people | Several terminals, headless, scripting |
 
