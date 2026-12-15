@@ -136,10 +136,39 @@ def self_check(report: str) -> int:
     return code
 
 
+def probe(report: str, path: str) -> int:
+    """`--probe FILE [terminal64.exe]`: tries to reach the terminal and writes what happened."""
+    lines: List[str] = []
+    try:
+        import MetaTrader5 as mt5
+        lines.append(f"package {getattr(mt5, '__version__', '?')} author {getattr(mt5, '__author__', '?')}")
+        for label, args in (("default", {}), ("path", {"path": path} if path else None)):
+            if args is None:
+                continue
+            started = time.time()
+            ok = mt5.initialize(timeout=60_000, **args)
+            lines.append(f"initialize {label}: {ok} {mt5.last_error()} after {time.time() - started:.0f}s")
+            if ok:
+                lines.append(f"terminal_info: {mt5.terminal_info()}")
+                lines.append(f"account_info login: {getattr(mt5.account_info(), 'login', None)}")
+                lines.append(f"version: {mt5.version()}")
+                lines.append(f"symbols: {len(mt5.symbols_get() or [])}")
+                mt5.shutdown()
+                break
+            mt5.shutdown()
+    except Exception as error:
+        lines.append(f"failed: {error!r}")
+    with open(report, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return 0
+
+
 def main() -> None:
     import sys
     if len(sys.argv) == 3 and sys.argv[1] == "--check":
         raise SystemExit(self_check(sys.argv[2]))
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--probe":
+        raise SystemExit(probe(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else ""))
     import tkinter as tk
     from tkinter import ttk
 
