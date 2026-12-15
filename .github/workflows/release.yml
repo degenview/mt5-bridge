@@ -44,4 +44,8 @@ jobs:
         run: |
           $hash = (Get-FileHash dist/DegenViewMT5Bridge.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  DegenViewMT5Bridge.exe" | Set-Content dist/DegenViewMT5Bridge.exe.sha256
+          # Publishing a draft creates its tag, and that tag starts this workflow again: leave the
+          # release that exists (and the exe people downloaded) alone.
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) { "Release $env:TAG already exists: nothing to do."; exit 0 }
           gh release create $env:TAG dist/DegenViewMT5Bridge.exe dist/DegenViewMT5Bridge.exe.sha256 --draft --generate-notes --title $env:TAG --target $env:TARGET
