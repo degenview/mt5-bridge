@@ -219,7 +219,8 @@ class Mt5Terminal(Terminal):
                 "    pip install MetaTrader5"
             )
         self.mt5 = mt5
-        if not (mt5.initialize(path) if path else mt5.initialize()):
+        # A terminal that never answers must end in an error, not hang: 30 s, not the default 60.
+        if not (mt5.initialize(path, timeout=30_000) if path else mt5.initialize(timeout=30_000)):
             raise BridgeError(f"Cannot reach the MetaTrader 5 terminal: {mt5.last_error()}. "
                               "Start it, log in to an account and try again.")
 
@@ -647,7 +648,9 @@ def start(settings: Settings, log: Callable[[str], None] = print,
         )
     opened = terminal is None
     if terminal is None:
+        log("Connecting to MetaTrader 5\u2026")
         terminal = Mt5Terminal(settings.terminal_path)
+        log("Connected to MetaTrader 5")
     try:
         names = settings.symbols or terminal.market_watch()
         if not names:
