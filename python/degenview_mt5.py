@@ -572,8 +572,12 @@ class Bridge:
             self.report("updated", {"bars": sent})
 
     def run(self, interval: float, once: bool = False,
-            sleep: Callable[[float], None] = time.sleep,
+            sleep: Optional[Callable[[float], None]] = None,
             keep_going: Callable[[], bool] = lambda: True) -> None:
+        """Sends until `keep_going` says stop. Its waits (between polls, and up to 30 s while
+        DegenView is away) end as soon as it does, so stopping never waits them out."""
+        if sleep is None:
+            sleep = lambda seconds: _pause(seconds, keep_going)  # noqa: E731
         waited = 1.0
         down = False
         while keep_going():
@@ -601,6 +605,15 @@ class Bridge:
 
 def _ignore(kind: str, data: dict) -> None:
     pass
+
+
+def _pause(seconds: float, keep_going: Callable[[], bool]) -> None:
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0 or not keep_going():
+            return
+        time.sleep(min(left, 0.1))
 
 
 def _timeframe_seconds(name: str) -> int:

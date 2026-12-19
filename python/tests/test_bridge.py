@@ -342,6 +342,15 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(any("not reachable" in line for line in self.logs))
         self.assertTrue(any("is back" in line for line in self.logs))
 
+    def test_stopping_does_not_wait_out_a_retry(self):
+        built = self.make(FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)}))
+        self.server.refuse = True
+        stop_at = time.monotonic() + 0.3
+        started = time.monotonic()
+        built.run(interval=1, keep_going=lambda: time.monotonic() < stop_at)
+        # The first retry is a second away; stopping ends the wait instead.
+        self.assertLess(time.monotonic() - started, 0.8)
+
     def test_once_stops_when_degenview_is_closed(self):
         self.server.refuse = True
         built = self.make(FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)}))
