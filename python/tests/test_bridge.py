@@ -468,6 +468,51 @@ class StartTests(unittest.TestCase):
         bridge.start(self.settings(once=False, interval=0), self.logs.append, keep_going, terminal)
         self.assertEqual(len(calls), 4)
 
+    def test_progress_is_reported_for_a_window(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 120_000),
+                                 "GBPUSD": minute_bars(utc(2026, 1, 15), 10)})
+        events = []
+        bridge.start(self.settings(), self.logs.append, terminal=terminal,
+                     report=lambda kind, data: events.append((kind, data)))
+        kinds = [kind for kind, _ in events]
+        self.assertEqual(kinds[:2], ["connected", "symbols"])
+        self.assertEqual(events[1][1], {"count": 2})
+        history = [data for kind, data in events if kind == "history"]
+        # Each symbol says when it starts, then after every page, with the bars sent so far.
+        self.assertEqual([(h["symbol"], h["index"], h["total"], h["bars"]) for h in history], [
+            ("EURUSD", 0, 2, 0), ("EURUSD", 0, 2, 50_000), ("EURUSD", 0, 2, 100_000),
+            ("EURUSD", 0, 2, 120_000), ("GBPUSD", 1, 2, 0), ("GBPUSD", 1, 2, 10)])
+        self.assertEqual(events[-1], ("live", {"symbols": 2}))
+
+    def test_a_closed_degenview_is_reported_and_its_return_too(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)})
+        events = []
+        built = bridge.Bridge(terminal, bridge.Client(self.server.url, TOKEN, timeout=5),
+                              bridge.TimeRule.parse("utc"), log=self.logs.append,
+                              report=lambda kind, data: events.append(kind))
+        built.add_symbols(["EURUSD"])
+        self.server.refuse = True
+        naps = []
+        def sleep(seconds):
+            naps.append(seconds)
+            self.server.refuse = len(naps) < 2
+        built.run(0, sleep=sleep, keep_going=lambda: len(naps) < 3)
+        self.assertEqual([kind for kind in events if kind != "history"], ["unreachable", "live"])
+
+    def test_the_max_bars_limit_is_said_only_when_it_cuts_the_history(self):
+        class Limited(FakeTerminal):
+            def max_bars(self):
+                return 100_000
+        def reported(history_bars):
+            events = []
+            terminal = Limited({"EURUSD": minute_bars(utc(2026, 1, 15), 3)})
+            bridge.start(self.settings(history_bars=history_bars), self.logs.append,
+                         terminal=terminal, report=lambda kind, data: events.append((kind, data)))
+            return [data for kind, data in events if kind == "max_bars"]
+        self.assertEqual(reported(None), [{"limit": 100_000}])
+        self.assertEqual(reported(500_000), [{"limit": 100_000}])
+        self.assertEqual(reported(50_000), [])
+
     def test_named_symbols_win_over_the_market_watch(self):
         terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3),
                                  "GBPUSD": minute_bars(utc(2026, 1, 15), 3)})

@@ -13,26 +13,26 @@ import os
 import queue
 import threading
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import degenview_mt5 as core
 
-# What the "Broker clock" list shows, and the rule each entry means.
+# The "Broker clock" list: what it shows, a line under it, and the rule it means.
 CLOCKS = [
-    ("Detect automatically (the market must be open)", "auto"),
-    ("New York based, GMT+2 / GMT+3 in summer (most brokers)", "ny-close"),
-    ("Europe based, GMT+2 / GMT+3 in summer", "eu"),
-    ("UTC", "utc"),
+    ("Detect automatically", "Reads a live price: the market must be open", "auto"),
+    ("New York close", "GMT+2, GMT+3 in US summer. Most brokers", "ny-close"),
+    ("Europe", "GMT+2, GMT+3 in European summer", "eu"),
+    ("UTC", "GMT+0 all year", "utc"),
 ]
 
-# What the "History bars" list shows, and the most bars each entry sends for a symbol ("": all).
-# The window sends minute bars; the spans are forex ones.
+# The "History bars" list: the most bars each entry sends for a symbol ("": all). The window
+# sends minute bars; the spans are forex ones.
 HISTORY = [
-    ("All MetaTrader has", ""),
-    ("1,000,000 (about 3 years of forex)", "1000000"),
-    ("500,000 (about 16 months of forex)", "500000"),
-    ("100,000 (about 3 months of forex)", "100000"),
-    ("50,000 (about 7 weeks of forex)", "50000"),
+    ("All MetaTrader has", "", ""),
+    ("1,000,000 bars", "About 3 years of forex", "1000000"),
+    ("500,000 bars", "About 16 months of forex", "500000"),
+    ("100,000 bars", "About 3 months of forex", "100000"),
+    ("50,000 bars", "About 7 weeks of forex", "50000"),
 ]
 
 DEFAULTS: Dict[str, object] = {
@@ -100,15 +100,15 @@ def to_settings(values: Dict[str, object]) -> core.Settings:
         token=str(values["token"]).strip(),
         server_time=str(values["clock"]),
         symbols=symbol_list(str(values["symbols"])),
-        history_bars=int(history) if history and any(history == bars for _, bars in HISTORY) else None,
+        history_bars=int(history) if history and any(history == bars for *_, bars in HISTORY) else None,
         prefix=str(values["prefix"]).strip(),
         terminal_path=str(values["terminal"]).strip().strip('"') or None,
     )
 
 
 class Worker:
-    """Runs the bridge on its own thread. `lines` carries what to show; the last line of a
-    finished run is a ("done", message-or-None) pair."""
+    """Runs the bridge on its own thread. `lines` carries what to show: ("log", line),
+    ("event", (kind, data)) from `core.start`'s report, and last ("done", message-or-None)."""
 
     def __init__(self, settings: core.Settings) -> None:
         self.settings = settings
@@ -126,12 +126,105 @@ class Worker:
         problem: Optional[str] = None
         try:
             core.start(self.settings, lambda line: self.lines.put(("log", line)),
-                       lambda: not self.stopping.is_set())
+                       lambda: not self.stopping.is_set(),
+                       report=lambda kind, data: self.lines.put(("event", (kind, data))))
         except core.BridgeError as error:
             problem = str(error)
         except Exception as error:  # a bug: say so rather than vanish
             problem = f"Unexpected error: {error!r}"
         self.lines.put(("done", problem))
+
+
+def plural(count: int, one: str, many: str) -> str:
+    return f"{count:,} {one if count == 1 else many}"
+
+
+class Status:
+    """What the window says about a run, from the worker's events.
+
+    `view` gives (tone, title, detail, fraction): tone is idle, busy, live, waiting or failed,
+    fraction the share of symbols whose history is sent, or None. `notices` holds what the user
+    should act on, by key: (title, body)."""
+
+    def __init__(self) -> None:
+        self.phase = "idle"
+        self.connected = False
+        self.symbols = 0
+        self.history: Optional[dict] = None
+        self.updated: Optional[float] = None
+        self.problem: Optional[str] = None
+        self.notices: Dict[str, Tuple[str, str]] = {}
+
+    @property
+    def running(self) -> bool:
+        return self.phase in ("connecting", "history", "live", "waiting", "stopping")
+
+    def started(self) -> None:
+        self.__init__()  # type: ignore[misc]
+        self.phase = "connecting"
+
+    def stopping(self) -> None:
+        self.phase = "stopping"
+
+    def finished(self, problem: Optional[str]) -> None:
+        self.phase = "failed" if problem else "stopped"
+        self.problem = problem
+
+    def event(self, kind: str, data: dict, now: Optional[float] = None) -> None:
+        if self.phase not in ("connecting", "history", "live", "waiting"):
+            return
+        if kind == "connected":
+            self.connected = True
+        elif kind == "symbols":
+            self.symbols = data["count"]
+        elif kind == "history":
+            self.phase, self.history = "history", data
+        elif kind == "live":
+            self.phase, self.symbols = "live", data["symbols"]
+        elif kind == "updated":
+            self.updated = time.time() if now is None else now
+        elif kind == "unreachable":
+            self.phase = "waiting"
+        elif kind == "max_bars":
+            self.notices["max_bars"] = (
+                f"MetaTrader gives at most {data['limit']:,} bars a symbol",
+                "For all of the history: in MetaTrader, open Tools \u25b8 Options \u25b8 Charts "
+                "and set Max bars in chart to Unlimited. Restart MetaTrader, then Stop and Start "
+                "here.")
+        elif kind == "clock_warning":
+            self.notices["clock"] = ("Check the broker clock", data["text"])
+
+    def view(self, has_token: bool = True) -> Tuple[str, str, str, Optional[float]]:
+        phase = self.phase
+        if phase == "connecting":
+            return ("busy", "Connecting",
+                    "Reading your symbols\u2026" if self.connected else "Waiting for MetaTrader 5\u2026",
+                    None)
+        if phase == "history" and self.history:
+            h = self.history
+            fraction = h["index"] / h["total"] if h["total"] > 1 else None
+            detail = f"{h['symbol']} \u00b7 {h['index'] + 1} of {h['total']}"
+            if h["bars"]:
+                detail += f" \u00b7 {plural(h['bars'], 'bar', 'bars')}"
+            return ("busy", "Sending history", detail, fraction)
+        if phase == "live":
+            detail = f"Sending {plural(self.symbols, 'symbol', 'symbols')} to DegenView"
+            if self.updated is not None:
+                detail += f" \u00b7 last update {time.strftime('%H:%M:%S', time.localtime(self.updated))}"
+            return ("live", "Live", detail, None)
+        if phase == "waiting":
+            return ("waiting", "Waiting for DegenView",
+                    "Open DegenView and check that its push source is switched on. Trying "
+                    "again\u2026", None)
+        if phase == "stopping":
+            return ("busy", "Stopping", "", None)
+        if phase == "failed":
+            return ("failed", "Stopped", self.problem or "", None)
+        if phase == "stopped":
+            return ("idle", "Stopped", "Press Start to send again.", None)
+        if not has_token:
+            return ("idle", "Not running", "Paste the push token from DegenView to start.", None)
+        return ("idle", "Not running", "Start sends MetaTrader 5 prices to DegenView.", None)
 
 
 def self_check(report: str) -> int:
@@ -186,152 +279,8 @@ def main() -> None:
         raise SystemExit(self_check(sys.argv[2]))
     if len(sys.argv) in (3, 4) and sys.argv[1] == "--probe":
         raise SystemExit(probe(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else ""))
-    import tkinter as tk
-    from tkinter import ttk
-
-    path = settings_path()
-    values = load(path)
-
-    root = tk.Tk()
-    root.title(f"DegenView MT5 Bridge {core.__version__}")
-    root.minsize(560, 460)
-    frame = ttk.Frame(root, padding=14)
-    frame.pack(fill="both", expand=True)
-    frame.columnconfigure(1, weight=1)
-    frame.rowconfigure(7, weight=1)
-
-    ttk.Label(frame, text="Sends MetaTrader 5 prices to DegenView as CUSTOM: symbols.",
-              font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=2, sticky="w")
-    ttk.Label(frame, justify="left", foreground="#555555", text=(
-        "Open DegenView and MetaTrader 5 first (log in to your account). In DegenView, go to\n"
-        "Settings > Data Sources, add a push source and copy its token here.")
-    ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 10))
-
-    token = tk.StringVar(value=str(values["token"]))
-    clock = tk.StringVar(value=next((label for label, rule in CLOCKS if rule == values["clock"]), CLOCKS[0][0]))
-    symbols = tk.StringVar(value=str(values["symbols"]))
-    history = tk.StringVar(value=next((label for label, bars in HISTORY if bars == values["history"]),
-                                      HISTORY[0][0]))
-    url = tk.StringVar(value=str(values["url"]))
-    prefix = tk.StringVar(value=str(values["prefix"]))
-    terminal = tk.StringVar(value=str(values["terminal"]))
-
-    def row(index: int, text: str) -> None:
-        ttk.Label(frame, text=text).grid(row=index, column=0, sticky="w", padx=(0, 10), pady=3)
-
-    row(2, "Push token")
-    token_entry = ttk.Entry(frame, textvariable=token, show="•")
-    token_entry.grid(row=2, column=1, sticky="ew")
-    row(3, "Broker clock")
-    ttk.Combobox(frame, textvariable=clock, state="readonly",
-                 values=[label for label, _ in CLOCKS]).grid(row=3, column=1, sticky="ew")
-    row(4, "Symbols")
-    ttk.Entry(frame, textvariable=symbols).grid(row=4, column=1, sticky="ew")
-    ttk.Label(frame, foreground="#555555", text="Empty sends everything in MetaTrader's Market Watch."
-              ).grid(row=5, column=1, sticky="w")
-
-    advanced = ttk.Frame(frame)
-    advanced.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 8))
-    advanced.columnconfigure(1, weight=1)
-    ttk.Label(advanced, text="DegenView address").grid(row=0, column=0, sticky="w", padx=(0, 10))
-    ttk.Entry(advanced, textvariable=url).grid(row=0, column=1, sticky="ew")
-    ttk.Label(advanced, text="Name prefix").grid(row=0, column=2, sticky="w", padx=(14, 10))
-    ttk.Entry(advanced, textvariable=prefix, width=10).grid(row=0, column=3)
-
-    ttk.Label(advanced, text="terminal64.exe").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(4, 0))
-    ttk.Entry(advanced, textvariable=terminal).grid(row=1, column=1, columnspan=3, sticky="ew", pady=(4, 0))
-    ttk.Label(advanced, foreground="#555555",
-              text="Only when you run several MetaTrader 5 programs: the path of the one to use."
-              ).grid(row=2, column=1, columnspan=3, sticky="w")
-
-    ttk.Label(advanced, text="History bars").grid(row=3, column=0, sticky="w", padx=(0, 10), pady=(4, 0))
-    ttk.Combobox(advanced, textvariable=history, state="readonly", width=36,
-                 values=[label for label, _ in HISTORY]).grid(row=3, column=1, sticky="w", pady=(4, 0))
-    ttk.Label(advanced, foreground="#555555",
-              text="For each symbol. MetaTrader's \"Max bars in chart\" setting still limits it."
-              ).grid(row=4, column=1, columnspan=3, sticky="w")
-
-    log = tk.Text(frame, height=10, state="disabled", wrap="word", relief="flat",
-                  background="#f4f4f4", font=("Consolas", 9))
-    log.grid(row=7, column=0, columnspan=2, sticky="nsew")
-
-    bottom = ttk.Frame(frame)
-    bottom.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-    bottom.columnconfigure(0, weight=1)
-    status = tk.StringVar(value="Not running.")
-    ttk.Label(bottom, textvariable=status, wraplength=380, justify="left").grid(row=0, column=0, sticky="w")
-    button = ttk.Button(bottom, text="Start")
-    button.grid(row=0, column=1, sticky="e")
-
-    state: Dict[str, Optional[Worker]] = {"worker": None}
-
-    def add(line: str) -> None:
-        append_log(log_path(), line)
-        log.configure(state="normal")
-        log.insert("end", f"{time.strftime('%H:%M:%S')}  {line}\n")
-        log.see("end")
-        log.configure(state="disabled")
-
-    def current() -> Dict[str, object]:
-        rule = next((r for label, r in CLOCKS if label == clock.get()), "auto")
-        bars = next((b for label, b in HISTORY if label == history.get()), "")
-        return {"url": url.get(), "token": token.get(), "clock": rule,
-                "symbols": symbols.get(), "history": bars, "prefix": prefix.get(), "terminal": terminal.get()}
-
-    def poll() -> None:
-        worker = state["worker"]
-        if worker is not None:
-            while True:
-                try:
-                    kind, payload = worker.lines.get_nowait()
-                except queue.Empty:
-                    break
-                if kind == "log":
-                    add(payload)
-                    status.set("Sending. Leave this window open (you can minimise it).")
-                else:
-                    state["worker"] = None
-                    button.configure(text="Start", state="normal")
-                    status.set(payload if payload else "Stopped.")
-                    if payload:
-                        add(payload)
-                    break
-        root.after(200, poll)
-
-    def toggle() -> None:
-        worker = state["worker"]
-        if worker is not None:
-            worker.stop()
-            button.configure(state="disabled")
-            status.set("Stopping…")
-            return
-        chosen = current()
-        try:
-            save(path, chosen)
-        except OSError as error:
-            add(f"Could not save settings: {error}")
-        worker = Worker(to_settings(chosen))
-        state["worker"] = worker
-        button.configure(text="Stop")
-        status.set("Connecting…")
-        worker.begin()
-
-    def close() -> None:
-        worker = state["worker"]
-        if worker is not None:
-            worker.stop()
-            worker.thread.join(3)
-        root.destroy()
-
-    button.configure(command=toggle)
-    root.protocol("WM_DELETE_WINDOW", close)
-    root.after(200, poll)
-    append_log(log_path(), f"started {core.__version__}")
-    if str(values["token"]).strip():
-        root.after(400, toggle)   # set up before: start sending on its own
-    else:
-        token_entry.focus_set()
-    root.mainloop()
+    import degenview_mt5_window
+    degenview_mt5_window.run(settings_path())
 
 
 if __name__ == "__main__":

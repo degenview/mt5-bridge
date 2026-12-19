@@ -25,9 +25,12 @@ jobs:
           python-version: "3.12"
       - run: pip install --require-hashes -r python/requirements-build.txt
       - run: python -m unittest discover -s python/tests -v
+      - run: python python/version_info.py version.txt
       - name: Build
         run: >
           pyinstaller --onefile --windowed --noconfirm --name DegenViewMT5Bridge
+          --icon python/assets/DegenView.ico --add-data "python/assets/DegenView.ico;assets"
+          --version-file version.txt
           --paths python --collect-all numpy --collect-all MetaTrader5 python/degenview_mt5_gui.py
       - name: Check the build
         shell: pwsh

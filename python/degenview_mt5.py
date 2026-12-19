@@ -397,6 +397,7 @@ class Bridge:
         prefix: str = "",
         overrides: Optional[Dict[str, str]] = None,
         log: Callable[[str], None] = print,
+        report: Optional[Callable[[str, dict], None]] = None,
     ) -> None:
         if timeframe not in TIMEFRAMES:
             raise ValueError(f"unknown timeframe {timeframe}: {', '.join(TIMEFRAMES)}")
@@ -409,6 +410,7 @@ class Bridge:
         self.prefix = prefix
         self.overrides = overrides or {}
         self.log = log
+        self.report = report or _ignore
         self.series: List[Series] = []
 
     # -- setup ------------------------------------------------------------------------------
@@ -448,8 +450,8 @@ class Bridge:
             if abs(measured - expected) >= 1800:
                 return (
                     f"{series.broker_name}'s newest tick is {measured / 3600:+.1f} h from UTC but "
-                    f"--server-time {self.rule.spec} says {expected / 3600:+.1f} h. If the market is "
-                    "open, every bar is shifted: check the rule (see the README)."
+                    f"the broker clock {self.rule.spec} says {expected / 3600:+.1f} h. If the market "
+                    "is open, every bar is shifted: check the broker clock (see the README)."
                 )
             return None
         return None
@@ -503,6 +505,7 @@ class Bridge:
         """Sends the bars opening before `before`, all the terminal has or `room` of them, newest
         first: what DegenView holds stays one piece, so a run cut short is carried on from there."""
         sent = 0
+        self._report_history(series, 0)
         while keep_going() and (room is None or sent < room):
             size = HISTORY_PAGE if room is None else min(HISTORY_PAGE, room - sent)
             page = self.terminal.before(series.broker_name, self.timeframe, before, size)
@@ -514,7 +517,12 @@ class Bridge:
                 series.last_sent = page[-1]
             before = page[0].time
             sent += len(page)
+            self._report_history(series, sent)
         return sent
+
+    def _report_history(self, series: Series, bars: int) -> None:
+        self.report("history", {"symbol": series.broker_name, "index": self.series.index(series),
+                                "total": len(self.series), "bars": bars})
 
     def sync(self, series: Series, keep_going: Callable[[], bool] = lambda: True) -> None:
         """Registers the series and brings DegenView level with the terminal: what is new since
@@ -529,14 +537,14 @@ class Bridge:
             recent = self.terminal.since(series.broker_name, self.timeframe,
                                          self.rule.to_server(held["last"] // 1000) - step)
             self._send(series, recent)
-            self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {len(recent)} bars since "
+            self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {len(recent):,} bars since "
                      f"{_stamp(held['last'] // 1000)}")
             before = self.rule.to_server(held["first"] // 1000)
         room = None if self.history_bars is None else self.history_bars - count
         older = self._send_older(series, before, room, keep_going)
         series.synced = True
         if older:
-            self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {older} bars of "
+            self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {older:,} bars of "
                      f"{'older ' if count else ''}history")
 
     def poll(self, series: Series) -> int:
@@ -551,11 +559,17 @@ class Bridge:
         return len(bars)
 
     def step(self, keep_going: Callable[[], bool] = lambda: True) -> None:
+        catching_up = not all(series.synced for series in self.series)
+        sent = 0
         for series in self.series:
             if not series.synced:
                 self.sync(series, keep_going)
             else:
-                self.poll(series)
+                sent += self.poll(series)
+        if catching_up:
+            self.report("live", {"symbols": len(self.series)})
+        elif sent:
+            self.report("updated", {"bars": sent})
 
     def run(self, interval: float, once: bool = False,
             sleep: Callable[[float], None] = time.sleep,
@@ -577,11 +591,16 @@ class Bridge:
                     raise BridgeError(f"DegenView is not listening at {self.client.url}: {error}")
                 if not down:
                     self.log(f"DegenView is not reachable ({error}); trying again")
+                    self.report("unreachable", {"error": str(error)})
                 down = True
                 for series in self.series:
                     series.synced = False
                 sleep(waited)
                 waited = min(waited * 2, 30.0)
+
+
+def _ignore(kind: str, data: dict) -> None:
+    pass
 
 
 def _timeframe_seconds(name: str) -> int:
@@ -690,9 +709,16 @@ class Settings:
 
 def start(settings: Settings, log: Callable[[str], None] = print,
           keep_going: Callable[[], bool] = lambda: True,
-          terminal: Optional[Terminal] = None) -> None:
+          terminal: Optional[Terminal] = None,
+          report: Optional[Callable[[str, dict], None]] = None) -> None:
     """Connects to the terminal and DegenView and sends until `keep_going` says stop. Raises
-    BridgeError for what the user can fix."""
+    BridgeError for what the user can fix.
+
+    `log` gets lines for people; `report` gets the same progress as (kind, data) for a window to
+    show, kind one of: connecting, connected, clock {rule}, symbols {count}, clock_warning {text},
+    max_bars {limit}, history {symbol, index, total, bars}, live {symbols}, updated {bars},
+    unreachable {error}. After unreachable, history and live follow as DegenView is caught up."""
+    report = report or _ignore
     if not settings.token.strip():
         raise BridgeError(
             "No push token. It is shown once in DegenView, under Settings > Data Sources, when "
@@ -701,8 +727,10 @@ def start(settings: Settings, log: Callable[[str], None] = print,
     opened = terminal is None
     if terminal is None:
         log("Connecting to MetaTrader 5\u2026")
+        report("connecting", {})
         terminal = Mt5Terminal(settings.terminal_path)
         log("Connected to MetaTrader 5")
+    report("connected", {})
     try:
         names = settings.symbols or terminal.market_watch()
         if not names:
@@ -719,6 +747,7 @@ def start(settings: Settings, log: Callable[[str], None] = print,
             spec = fits[0]
             others = f" ({', '.join(fits[1:])} fit too)" if len(fits) > 1 else ""
             log(f"Broker clock: {spec}{others}")
+            report("clock", {"rule": spec})
         try:
             rule = TimeRule.parse(spec)
         except ValueError as error:
@@ -726,18 +755,23 @@ def start(settings: Settings, log: Callable[[str], None] = print,
         bridge = Bridge(
             terminal, Client(settings.url, settings.token.strip()), rule, settings.timeframe,
             settings.history_bars, settings.volume, settings.prefix, settings.overrides, log=log,
+            report=report,
         )
         bridge.add_symbols(names)
         if not bridge.series:
             raise BridgeError("None of the symbols could be sent.")
+        report("symbols", {"count": len(bridge.series)})
         warning = bridge.check_clock()
         if warning:
             log(f"WARNING: {warning}")
+            report("clock_warning", {"text": warning})
         limit = terminal.max_bars()
-        if limit and limit < UNLIMITED_BARS:
+        if limit and limit < UNLIMITED_BARS and (settings.history_bars is None
+                                                  or settings.history_bars > limit):
             log(f"MetaTrader keeps {limit:,} bars a chart, so no more than that is sent. For all "
                 "the history: in MetaTrader, Tools > Options > Charts > Max bars in chart > "
                 "Unlimited, then restart MetaTrader and this program.")
+            report("max_bars", {"limit": limit})
         try:
             bridge.run(settings.interval, settings.once, keep_going=keep_going)
         except ApiError as error:
