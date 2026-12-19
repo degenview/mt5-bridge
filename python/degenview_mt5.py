@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 DEFAULT_URL = "http://127.0.0.1:8766"
 # The API takes 10,000 observations a request; this keeps a request well under its 4 MiB.
@@ -37,6 +37,9 @@ BATCH = 5000
 OVERLAP_BARS = 3
 # What a terminal that is still downloading history is given to answer, in seconds.
 HISTORY_WAIT = 20.0
+HISTORY_PAGE = 50_000  # bars read from the terminal at a time
+OLDER_WAIT = 2.0  # given to the terminal to fetch older bars before there are taken to be none
+UNLIMITED_BARS = 100_000_000  # what "Max bars in chart: Unlimited" reads as
 
 
 # ---------------------------------------------------------------------------------------------
@@ -185,11 +188,70 @@ class SymbolInfo:
     currency: str
 
 
+# Instrument groups for choosing symbols. A terminal's symbol path is hierarchical
+# ("Forex\\Majors\\EURUSD") and its first part names the group; brokers name them
+# differently, so several spellings fold into one group.
+CATEGORY_ALIASES = {
+    "forex": "Forex", "fx": "Forex", "currencies": "Forex",
+    "metals": "Commodities", "metal": "Commodities",
+    "commodities": "Commodities", "commodity": "Commodities",
+    "energy": "Commodities", "oil": "Commodities",
+    "crypto": "Crypto", "cryptocurrency": "Crypto", "cryptocurrencies": "Crypto",
+    "stocks": "Stocks", "stock": "Stocks", "shares": "Stocks",
+    "equities": "Stocks", "equity": "Stocks",
+    "etf": "ETF", "etfs": "ETF",
+    "indices": "Indices", "index": "Indices",
+    "futures": "Futures", "future": "Futures",
+    "bonds": "Bonds", "bond": "Bonds",
+}
+CATEGORY_ORDER = ("Forex", "Commodities", "Crypto", "Indices", "Stocks", "ETF", "Futures",
+                  "Bonds", "Other")
+
+
+def category_of(info: SymbolInfo) -> str:
+    """The group of a symbol from its terminal path: 'Forex\\Majors' is Forex, 'Metals' is
+    Commodities. A group not known here keeps its own name; no path is Other."""
+    top = info.path.replace("/", "\\").split("\\")[0].strip()
+    return CATEGORY_ALIASES.get(top.lower(), top or "Other")
+
+
+def group_symbols(infos: Iterable[SymbolInfo]) -> Dict[str, List[SymbolInfo]]:
+    """Symbols by group: the known groups in a fixed order, then the others by name, each
+    group's symbols by name."""
+    bucket: Dict[str, List[SymbolInfo]] = {}
+    for info in infos:
+        bucket.setdefault(category_of(info), []).append(info)
+    known = [name for name in CATEGORY_ORDER if name in bucket]
+    others = sorted((name for name in bucket if name not in CATEGORY_ORDER), key=str.lower)
+    return {name: sorted(bucket[name], key=lambda i: i.name.lower()) for name in known + others}
+
+
+def expand_names(names: Sequence[str], known: Iterable[str]) -> List[str]:
+    """Symbol names as the user gave them. A name with spaces in it ("US 30", "Volatility 75
+    Index") is one name when the terminal has it; otherwise it is a list written with spaces
+    ("EURUSD GBPUSD", how older versions were told to accept them)."""
+    have = set(known)
+    expanded: List[str] = []
+    for name in names:
+        name = name.strip()
+        if not name:
+            continue
+        if name in have or len(name.split()) == 1:
+            expanded.append(name)
+        else:
+            expanded.extend(name.split())
+    return list(dict.fromkeys(expanded))
+
+
 class Terminal:
     """What the bridge needs from MetaTrader 5. [`Mt5Terminal`] is the real one."""
 
     def market_watch(self) -> List[str]:
         raise NotImplementedError
+
+    def all_symbols(self) -> List[SymbolInfo]:
+        """Every symbol the terminal knows, the Market Watch among them, to choose from."""
+        return [info for info in (self.symbol(name) for name in self.market_watch()) if info]
 
     def symbol(self, name: str) -> Optional[SymbolInfo]:
         raise NotImplementedError
@@ -201,6 +263,15 @@ class Terminal:
     def newest(self, name: str, timeframe: str, count: int) -> List[Bar]:
         """The newest `count` bars, oldest first."""
         raise NotImplementedError
+
+    def before(self, name: str, timeframe: str, server_s: Optional[int], count: int) -> List[Bar]:
+        """The newest `count` bars opening before `server_s` (None: the newest of all), oldest
+        first. Fewer or none where the terminal has no more."""
+        raise NotImplementedError
+
+    def max_bars(self) -> Optional[int]:
+        """The most bars the terminal keeps of a chart, if it says."""
+        return None
 
     def since(self, name: str, timeframe: str, from_server_s: int) -> List[Bar]:
         """The bars opening at or after `from_server_s`, oldest first."""
@@ -235,6 +306,11 @@ class Mt5Terminal(Terminal):
     def market_watch(self) -> List[str]:
         return [s.name for s in (self.mt5.symbols_get() or []) if s.visible]
 
+    def all_symbols(self) -> List[SymbolInfo]:
+        return [SymbolInfo(name=s.name, description=s.description, path=s.path, digits=s.digits,
+                           tick_size=s.trade_tick_size or s.point, currency=s.currency_profit)
+                for s in (self.mt5.symbols_get() or [])]
+
     def symbol(self, name: str) -> Optional[SymbolInfo]:
         if not self.mt5.symbol_select(name, True):
             return None
@@ -264,9 +340,9 @@ class Mt5Terminal(Terminal):
             for r in rows
         ]
 
-    def _wait_for(self, fetch: Callable[[], object]) -> List[Bar]:
+    def _wait_for(self, fetch: Callable[[], object], wait: float = HISTORY_WAIT) -> List[Bar]:
         """A symbol never opened has no history until the terminal has downloaded it: ask again."""
-        deadline = time.monotonic() + HISTORY_WAIT
+        deadline = time.monotonic() + wait
         while True:
             bars = self._bars(fetch())
             if bars or time.monotonic() >= deadline:
@@ -276,6 +352,18 @@ class Mt5Terminal(Terminal):
     def newest(self, name: str, timeframe: str, count: int) -> List[Bar]:
         tf = self._timeframe(timeframe)
         return self._wait_for(lambda: self.mt5.copy_rates_from_pos(name, tf, 0, count))
+
+    def before(self, name: str, timeframe: str, server_s: Optional[int], count: int) -> List[Bar]:
+        if server_s is None:
+            return self.newest(name, timeframe, count)
+        tf = self._timeframe(timeframe)
+        bars = self._wait_for(lambda: self.mt5.copy_rates_from(name, tf, server_s - 1, count),
+                              OLDER_WAIT)
+        return [bar for bar in bars if bar.time < server_s]
+
+    def max_bars(self) -> Optional[int]:
+        info = self.mt5.terminal_info()
+        return info.maxbars if info else None
 
     def since(self, name: str, timeframe: str, from_server_s: int) -> List[Bar]:
         # Plain integers, never datetimes: the package converts those with the computer's time
@@ -368,11 +456,12 @@ class Bridge:
         client: Client,
         rule: TimeRule,
         timeframe: str = "M1",
-        history_bars: int = 50_000,
+        history_bars: Optional[int] = None,
         volume: str = "tick",
         prefix: str = "",
         overrides: Optional[Dict[str, str]] = None,
         log: Callable[[str], None] = print,
+        report: Optional[Callable[[str, dict], None]] = None,
     ) -> None:
         if timeframe not in TIMEFRAMES:
             raise ValueError(f"unknown timeframe {timeframe}: {', '.join(TIMEFRAMES)}")
@@ -385,6 +474,7 @@ class Bridge:
         self.prefix = prefix
         self.overrides = overrides or {}
         self.log = log
+        self.report = report or _ignore
         self.series: List[Series] = []
 
     # -- setup ------------------------------------------------------------------------------
@@ -424,8 +514,8 @@ class Bridge:
             if abs(measured - expected) >= 1800:
                 return (
                     f"{series.broker_name}'s newest tick is {measured / 3600:+.1f} h from UTC but "
-                    f"--server-time {self.rule.spec} says {expected / 3600:+.1f} h. If the market is "
-                    "open, every bar is shifted: check the rule (see the README)."
+                    f"the broker clock {self.rule.spec} says {expected / 3600:+.1f} h. If the market "
+                    "is open, every bar is shifted: check the broker clock (see the README)."
                 )
             return None
         return None
@@ -462,33 +552,64 @@ class Bridge:
             "volume": volume,
         }
 
+    def _post(self, series: Series, bars: Sequence[Bar]) -> None:
+        self.client.call("POST", "/v1/observations", {
+            "symbol": series.code,
+            "observations": [self._observation(bar) for bar in bars],
+        })
+
     def _send(self, series: Series, bars: Sequence[Bar]) -> None:
         for start in range(0, len(bars), BATCH):
-            chunk = bars[start:start + BATCH]
-            self.client.call("POST", "/v1/observations", {
-                "symbol": series.code,
-                "observations": [self._observation(bar) for bar in chunk],
-            })
+            self._post(series, bars[start:start + BATCH])
         if bars:
             series.last_sent = bars[-1]
 
-    def sync(self, series: Series) -> None:
-        """Registers the series and brings DegenView level with the terminal: the whole history
-        the first time, afterwards what is missing (a few bars back, to finish a half-finished one)."""
+    def _send_older(self, series: Series, before: Optional[int], room: Optional[int],
+                    keep_going: Callable[[], bool]) -> int:
+        """Sends the bars opening before `before`, all the terminal has or `room` of them, newest
+        first: what DegenView holds stays one piece, so a run cut short is carried on from there."""
+        sent = 0
+        self._report_history(series, 0)
+        while keep_going() and (room is None or sent < room):
+            size = HISTORY_PAGE if room is None else min(HISTORY_PAGE, room - sent)
+            page = self.terminal.before(series.broker_name, self.timeframe, before, size)
+            if not page:
+                break
+            for end in range(len(page), 0, -BATCH):
+                self._post(series, page[max(end - BATCH, 0):end])
+            if before is None:
+                series.last_sent = page[-1]
+            before = page[0].time
+            sent += len(page)
+            self._report_history(series, sent)
+        return sent
+
+    def _report_history(self, series: Series, bars: int) -> None:
+        self.report("history", {"symbol": series.broker_name, "index": self.series.index(series),
+                                "total": len(self.series), "bars": bars})
+
+    def sync(self, series: Series, keep_going: Callable[[], bool] = lambda: True) -> None:
+        """Registers the series and brings DegenView level with the terminal: what is new since
+        its newest bar (a few bars back, to finish a half-finished one), and whatever the terminal
+        has before its oldest one."""
         self.client.call("PUT", f"/v1/symbols/{series.code}", self._definition(series))
         held = self.client.call("GET", f"/v1/symbols/{series.code}/availability")
-        last_ms = held.get("last")
-        if held.get("count") and last_ms is not None:
-            step = _timeframe_seconds(self.timeframe)
-            from_server = self.rule.to_server(last_ms // 1000) - OVERLAP_BARS * step
-            bars = self.terminal.since(series.broker_name, self.timeframe, from_server)
-            what = f"{len(bars)} bars since {_stamp(last_ms // 1000)}"
-        else:
-            bars = self.terminal.newest(series.broker_name, self.timeframe, self.history_bars)
-            what = f"{len(bars)} bars of history"
-        self._send(series, bars)
+        count = held.get("count") or 0
+        before = None
+        if count:
+            step = _timeframe_seconds(self.timeframe) * OVERLAP_BARS
+            recent = self.terminal.since(series.broker_name, self.timeframe,
+                                         self.rule.to_server(held["last"] // 1000) - step)
+            self._send(series, recent)
+            self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {len(recent):,} bars since "
+                     f"{_stamp(held['last'] // 1000)}")
+            before = self.rule.to_server(held["first"] // 1000)
+        room = None if self.history_bars is None else self.history_bars - count
+        older = self._send_older(series, before, room, keep_going)
         series.synced = True
-        self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {what}")
+        if older:
+            self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {older:,} bars of "
+                     f"{'older ' if count else ''}history")
 
     def poll(self, series: Series) -> int:
         """Sends what the terminal has that DegenView may not: the forming bar and any new one."""
@@ -501,21 +622,31 @@ class Bridge:
         self._send(series, bars)
         return len(bars)
 
-    def step(self) -> None:
+    def step(self, keep_going: Callable[[], bool] = lambda: True) -> None:
+        catching_up = not all(series.synced for series in self.series)
+        sent = 0
         for series in self.series:
             if not series.synced:
-                self.sync(series)
+                self.sync(series, keep_going)
             else:
-                self.poll(series)
+                sent += self.poll(series)
+        if catching_up:
+            self.report("live", {"symbols": len(self.series)})
+        elif sent:
+            self.report("updated", {"bars": sent})
 
     def run(self, interval: float, once: bool = False,
-            sleep: Callable[[float], None] = time.sleep,
+            sleep: Optional[Callable[[float], None]] = None,
             keep_going: Callable[[], bool] = lambda: True) -> None:
+        """Sends until `keep_going` says stop. Its waits (between polls, and up to 30 s while
+        DegenView is away) end as soon as it does, so stopping never waits them out."""
+        if sleep is None:
+            sleep = lambda seconds: _pause(seconds, keep_going)  # noqa: E731
         waited = 1.0
         down = False
         while keep_going():
             try:
-                self.step()
+                self.step(keep_going)
                 if down:
                     self.log("DegenView is back")
                 down = False
@@ -528,11 +659,25 @@ class Bridge:
                     raise BridgeError(f"DegenView is not listening at {self.client.url}: {error}")
                 if not down:
                     self.log(f"DegenView is not reachable ({error}); trying again")
+                    self.report("unreachable", {"error": str(error)})
                 down = True
                 for series in self.series:
                     series.synced = False
                 sleep(waited)
                 waited = min(waited * 2, 30.0)
+
+
+def _ignore(kind: str, data: dict) -> None:
+    pass
+
+
+def _pause(seconds: float, keep_going: Callable[[], bool]) -> None:
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0 or not keep_going():
+            return
+        time.sleep(min(left, 0.1))
 
 
 def _timeframe_seconds(name: str) -> int:
@@ -586,8 +731,9 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         "terminal's Market Watch)")
     parser.add_argument("--timeframe", default="M1", choices=sorted(TIMEFRAMES, key=list(TIMEFRAMES).index),
                         help="candle length to send (default M1; DegenView builds longer ones)")
-    parser.add_argument("--history-bars", type=int, default=50_000,
-                        help="bars of history sent the first time (default 50000)")
+    parser.add_argument("--history-bars", type=int,
+                        help="at most this many bars of history a symbol (default: all the "
+                             "terminal has)")
     parser.add_argument("--volume", choices=("tick", "real"), default="tick",
                         help="which volume to send (default tick: forex has no real volume)")
     parser.add_argument("--prefix", default="", help="put in front of every code, e.g. MT5_")
@@ -629,7 +775,7 @@ class Settings:
     server_time: str                   # a rule, or "auto"
     symbols: List[str] = dataclasses.field(default_factory=list)   # empty: the Market Watch
     timeframe: str = "M1"
-    history_bars: int = 50_000
+    history_bars: Optional[int] = None  # None: all the terminal has
     volume: str = "tick"
     prefix: str = ""
     overrides: Dict[str, str] = dataclasses.field(default_factory=dict)
@@ -638,11 +784,31 @@ class Settings:
     once: bool = False
 
 
+def list_symbols(terminal_path: Optional[str] = None) -> List[SymbolInfo]:
+    """Every symbol a terminal knows, from a connection opened for this call. Raises
+    BridgeError when the terminal cannot be reached."""
+    terminal = Mt5Terminal(terminal_path)
+    try:
+        return terminal.all_symbols()
+    finally:
+        terminal.close()
+
+
 def start(settings: Settings, log: Callable[[str], None] = print,
           keep_going: Callable[[], bool] = lambda: True,
-          terminal: Optional[Terminal] = None) -> None:
+          terminal: Optional[Terminal] = None,
+          report: Optional[Callable[[str, dict], None]] = None,
+          ready: Optional[Callable[[Terminal], None]] = None) -> None:
     """Connects to the terminal and DegenView and sends until `keep_going` says stop. Raises
-    BridgeError for what the user can fix."""
+    BridgeError for what the user can fix.
+
+    `log` gets lines for people; `report` gets the same progress as (kind, data) for a window to
+    show, kind one of: connecting, connected, clock {rule}, symbols {count}, clock_warning {text},
+    max_bars {limit}, history {symbol, index, total, bars}, live {symbols}, updated {bars},
+    unreachable {error}. After unreachable, history and live follow as DegenView is caught up.
+    `ready` is handed the terminal once it is open; it is only to be used from inside
+    `keep_going`, which runs on the bridge's thread."""
+    report = report or _ignore
     if not settings.token.strip():
         raise BridgeError(
             "No push token. It is shown once in DegenView, under Settings > Data Sources, when "
@@ -651,10 +817,16 @@ def start(settings: Settings, log: Callable[[str], None] = print,
     opened = terminal is None
     if terminal is None:
         log("Connecting to MetaTrader 5\u2026")
+        report("connecting", {})
         terminal = Mt5Terminal(settings.terminal_path)
         log("Connected to MetaTrader 5")
+    report("connected", {})
+    if ready is not None:
+        ready(terminal)
     try:
         names = settings.symbols or terminal.market_watch()
+        if any(len(name.split()) > 1 for name in names):
+            names = expand_names(names, (info.name for info in terminal.all_symbols()))
         if not names:
             raise BridgeError("No symbols: show some in the terminal's Market Watch (View > "
                               "Market Watch) or name them.")
@@ -669,6 +841,7 @@ def start(settings: Settings, log: Callable[[str], None] = print,
             spec = fits[0]
             others = f" ({', '.join(fits[1:])} fit too)" if len(fits) > 1 else ""
             log(f"Broker clock: {spec}{others}")
+            report("clock", {"rule": spec})
         try:
             rule = TimeRule.parse(spec)
         except ValueError as error:
@@ -676,13 +849,23 @@ def start(settings: Settings, log: Callable[[str], None] = print,
         bridge = Bridge(
             terminal, Client(settings.url, settings.token.strip()), rule, settings.timeframe,
             settings.history_bars, settings.volume, settings.prefix, settings.overrides, log=log,
+            report=report,
         )
         bridge.add_symbols(names)
         if not bridge.series:
             raise BridgeError("None of the symbols could be sent.")
+        report("symbols", {"count": len(bridge.series)})
         warning = bridge.check_clock()
         if warning:
             log(f"WARNING: {warning}")
+            report("clock_warning", {"text": warning})
+        limit = terminal.max_bars()
+        if limit and limit < UNLIMITED_BARS and (settings.history_bars is None
+                                                  or settings.history_bars > limit):
+            log(f"MetaTrader keeps {limit:,} bars a chart, so no more than that is sent. For all "
+                "the history: in MetaTrader, Tools > Options > Charts > Max bars in chart > "
+                "Unlimited, then restart MetaTrader and this program.")
+            report("max_bars", {"limit": limit})
         try:
             bridge.run(settings.interval, settings.once, keep_going=keep_going)
         except ApiError as error:

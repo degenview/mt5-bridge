@@ -31,18 +31,28 @@ The easiest way. No Python, no files to copy into MetaTrader, no URL to allow in
 1. In DegenView, open Settings ▸ Data Sources, add a push source and copy its token.
 2. Start MetaTrader 5 and log in to your account (a demo account works).
 3. Run `DegenViewMT5Bridge.exe` (from the latest release, or from the
-   *Build Windows app* workflow), paste the token and press Start.
+   *Build Windows app* workflow), paste the token on its Settings page and press Start.
 
-It reads the clock from a live price when the market is open ("Detect automatically"). Settings and a
-log (`bridge.log`) are kept in `%APPDATA%\DegenViewMT5Bridge`; with a token saved, it starts sending
-when you open it. Windows may warn that the app is from an unknown publisher: it is not code-signed.
+Under **Symbols**, **Browse…** lists every symbol the terminal knows, grouped (Forex, Commodities,
+Crypto, Indices, Stocks and so on) and searchable by name or description: tick the ones to send, or
+a whole group of what the search shows. With none ticked, everything in MetaTrader's Market Watch is
+sent. It works while the bridge runs, which then starts again with the new choice. Names with spaces
+in them (`US 30`, `Volatility 75 Index`) are kept whole; a name MetaTrader does not list can be typed
+into the search and added.
+
+The window shows what the bridge is doing (connecting, sending history, live, waiting for DegenView,
+or why it stopped) and what you need to do, such as raising MetaTrader's Max bars in chart; its
+Activity page keeps the log. It reads the clock from a live price when the market is open ("Detect
+automatically"). Settings save as you type and a log (`bridge.log`) is written, both in
+`%APPDATA%\DegenViewMT5Bridge`; with a token saved, it starts sending when you open it. Windows may
+warn that the app is from an unknown publisher: it is not code-signed.
 
 Status: built in CI from hash-pinned dependencies; CI proves it can load the `MetaTrader5` package.
 Run in a Windows VM against a logged-in MetaQuotes demo account it detected the clock, registered 13
 symbols, sent 50,000 M1 bars each, and kept the forming bar current; the last bar matched UTC now.
 Not yet tried: a real broker account, and the app against DegenView itself (only against its push-API
-code). Leave the *terminal64.exe* field empty unless you run several terminals: naming the path of a
-terminal that is already running made MetaTrader's API time out in that test.
+code). Leave the *MetaTrader* field (Settings ▸ Advanced) empty unless you run several terminals:
+naming the path of a terminal that is already running made MetaTrader's API time out in that test.
 
 Releases: pushing a `v*` tag builds the exe and drafts a GitHub release with its SHA-256.
 
@@ -101,10 +111,11 @@ what is missing and stops; `--token-file` reads the token from a file; `--help` 
   `EURUSD.r` is `EURUSD_R`, `#AAPL` is `AAPL`. A code is identity (saved charts and alerts keep it), so
   give your own where you want to (`--map XAUUSD.r=GOLD`, or `InpMap`), and `--prefix MT5_` keeps the
   terminal's symbols apart from other `CUSTOM:` ones.
-- **History.** The first time, the newest 50,000 bars (`--history-bars`), as far as the terminal has
-  them: its **Max bars in chart** setting (Tools ▸ Options ▸ Charts) is the limit, 100,000 by default
-  (about 70 days of M1 on forex). Afterwards only what is missing, a few bars back. Raise the limit and
-  restart to send more.
+- **History.** Every bar the terminal has, newest first; a later run sends what is new and any older
+  bars the terminal has gained. **Set Max bars in chart to Unlimited** (Tools ▸ Options ▸ Charts),
+  then restart MetaTrader and the bridge: the default, 100,000, is about 70 days of M1 on forex. All
+  of a broker's M1 history can be millions of bars and hundreds of megabytes a symbol; to send less,
+  pick a number under **History bars** in the window (`--history-bars`, `InpHistoryBars`), or choose fewer symbols.
 - **Volume.** Tick volume (the number of price changes), which is all forex has. Stocks and futures
   can send real volume (`--volume real`, `InpVolume`).
 - **Calendar.** Symbols under `Forex` in the terminal's tree use DegenView's forex week; the rest are

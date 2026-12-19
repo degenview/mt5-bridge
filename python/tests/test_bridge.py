@@ -132,6 +132,9 @@ class FakeTerminal(bridge.Terminal):
     def newest(self, name, timeframe, count):
         return self.bars[name][-count:]
 
+    def before(self, name, timeframe, server_s, count):
+        return [bar for bar in self.bars[name] if server_s is None or bar.time < server_s][-count:]
+
     def since(self, name, timeframe, from_server_s):
         return [bar for bar in self.bars[name] if bar.time >= from_server_s]
 
@@ -142,6 +145,58 @@ def minute_bars(first_server_s, count, base=1.1):
                    base + i * 1e-4 - 5e-5, base + i * 1e-4 + 1e-5, 10 + i, 0)
         for i in range(count)
     ]
+
+
+def info(name, path, description=None):
+    return bridge.SymbolInfo(name, description or f"{name} desc", path, 5, 0.00001, "USD")
+
+
+class CategoryTests(unittest.TestCase):
+    def test_the_top_of_the_path_names_the_group(self):
+        self.assertEqual(bridge.category_of(info("EURUSD", "Forex\\Majors")), "Forex")
+        self.assertEqual(bridge.category_of(info("BTCUSD", "Crypto\\BTC")), "Crypto")
+        self.assertEqual(bridge.category_of(info("AAPL", "Stocks/NASDAQ/US")), "Stocks")
+
+    def test_aliases_fold_into_one_category(self):
+        self.assertEqual(bridge.category_of(info("XAUUSD", "Metals")), "Commodities")
+        self.assertEqual(bridge.category_of(info("USOIL", "Energy")), "Commodities")
+        self.assertEqual(bridge.category_of(info("BTCUSD", "Cryptocurrency")), "Crypto")
+        self.assertEqual(bridge.category_of(info("SP500", "Index")), "Indices")
+
+    def test_an_unknown_group_keeps_its_name_and_no_path_is_other(self):
+        self.assertEqual(bridge.category_of(info("ODD", "Options")), "Options")
+        self.assertEqual(bridge.category_of(info("X", "")), "Other")
+
+    def test_groups_are_ordered_with_known_first_and_sorted_within(self):
+        groups = bridge.group_symbols([
+            info("ZECUSD", "Crypto"), info("BTCUSD", "Crypto"), info("EURUSD", "Forex\\Majors"),
+            info("XAUUSD", "Metals"), info("AAA", "Options"), info("B", "binary"),
+        ])
+        self.assertEqual(list(groups), ["Forex", "Commodities", "Crypto", "binary", "Options"])
+        self.assertEqual([s.name for s in groups["Crypto"]], ["BTCUSD", "ZECUSD"])
+
+    def test_list_symbols_opens_and_closes_a_terminal(self):
+        infos = [info("EURUSD", "Forex\\Majors")]
+        calls = {"closed": False}
+
+        class Stub(bridge.Mt5Terminal):
+            def __init__(self, path=None):
+                self.mt5 = None
+
+            def close(self):
+                calls["closed"] = True
+
+            def all_symbols(self):
+                return infos
+
+        with mock.patch.object(bridge, "Mt5Terminal", Stub):
+            self.assertEqual(bridge.list_symbols(None), infos)
+        self.assertTrue(calls["closed"])
+
+    def test_a_name_with_spaces_is_one_name_when_the_terminal_has_it(self):
+        known = ["EURUSD", "GBPUSD", "US 30"]
+        self.assertEqual(bridge.expand_names(["US 30", "EURUSD GBPUSD", " XAUUSD "], known),
+                         ["US 30", "EURUSD", "GBPUSD", "XAUUSD"])
 
 
 class TimeRuleTests(unittest.TestCase):
@@ -254,6 +309,32 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(sum(len(body["observations"]) for body in sent), 34)
         self.assertEqual(len(self.server.posted("EURUSD")), 130)
 
+    def test_all_the_history_is_sent_a_page_at_a_time_newest_first(self):
+        first = utc(2026, 1, 15, 10)
+        terminal = FakeTerminal({"EURUSD": minute_bars(first, 500)})
+        with mock.patch.object(bridge, "HISTORY_PAGE", 200), mock.patch.object(bridge, "BATCH", 150):
+            self.make(terminal).step()
+        sent = [body["observations"] for method, _, body in self.server.requests if method == "POST"]
+        self.assertEqual(len(self.server.posted("EURUSD")), 500)
+        # Each request is older than the one before, so what is held never has a hole in it.
+        for newer, older in zip(sent, sent[1:]):
+            self.assertEqual(older[-1]["time"] + 60_000, newer[0]["time"])
+
+    def test_history_the_terminal_has_since_gained_is_sent_on_the_next_run(self):
+        first = utc(2026, 1, 15, 10)
+        everything = minute_bars(first, 500)
+        terminal = FakeTerminal({"EURUSD": everything[400:]})
+        self.make(terminal).step()
+        terminal.bars["EURUSD"] = everything + minute_bars(first + 60 * 500, 2)
+        self.server.requests.clear()
+        self.make(terminal).step()
+        held = self.server.posted("EURUSD")
+        self.assertEqual((len(held), min(held)), (502, first * 1000))
+        sent = sum(len(body["observations"]) for method, _, body in self.server.requests
+                   if method == "POST")
+        # The 400 older ones, the two new ones and the few held bars sent again.
+        self.assertLess(sent, 410)
+
     def test_the_forming_bar_is_corrected_and_a_new_one_added(self):
         start = utc(2026, 1, 15)
         terminal = FakeTerminal({"EURUSD": minute_bars(start, 10)})
@@ -312,6 +393,15 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(self.server.posted("EURUSD")), 25)
         self.assertTrue(any("not reachable" in line for line in self.logs))
         self.assertTrue(any("is back" in line for line in self.logs))
+
+    def test_stopping_does_not_wait_out_a_retry(self):
+        built = self.make(FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)}))
+        self.server.refuse = True
+        stop_at = time.monotonic() + 0.3
+        started = time.monotonic()
+        built.run(interval=1, keep_going=lambda: time.monotonic() < stop_at)
+        # The first retry is a second away; stopping ends the wait instead.
+        self.assertLess(time.monotonic() - started, 0.8)
 
     def test_once_stops_when_degenview_is_closed(self):
         self.server.refuse = True
@@ -438,6 +528,59 @@ class StartTests(unittest.TestCase):
             return len(calls) < 4
         bridge.start(self.settings(once=False, interval=0), self.logs.append, keep_going, terminal)
         self.assertEqual(len(calls), 4)
+
+    def test_progress_is_reported_for_a_window(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 120_000),
+                                 "GBPUSD": minute_bars(utc(2026, 1, 15), 10)})
+        events = []
+        bridge.start(self.settings(), self.logs.append, terminal=terminal,
+                     report=lambda kind, data: events.append((kind, data)))
+        kinds = [kind for kind, _ in events]
+        self.assertEqual(kinds[:2], ["connected", "symbols"])
+        self.assertEqual(events[1][1], {"count": 2})
+        history = [data for kind, data in events if kind == "history"]
+        # Each symbol says when it starts, then after every page, with the bars sent so far.
+        self.assertEqual([(h["symbol"], h["index"], h["total"], h["bars"]) for h in history], [
+            ("EURUSD", 0, 2, 0), ("EURUSD", 0, 2, 50_000), ("EURUSD", 0, 2, 100_000),
+            ("EURUSD", 0, 2, 120_000), ("GBPUSD", 1, 2, 0), ("GBPUSD", 1, 2, 10)])
+        self.assertEqual(events[-1], ("live", {"symbols": 2}))
+
+    def test_a_closed_degenview_is_reported_and_its_return_too(self):
+        terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3)})
+        events = []
+        built = bridge.Bridge(terminal, bridge.Client(self.server.url, TOKEN, timeout=5),
+                              bridge.TimeRule.parse("utc"), log=self.logs.append,
+                              report=lambda kind, data: events.append(kind))
+        built.add_symbols(["EURUSD"])
+        self.server.refuse = True
+        naps = []
+        def sleep(seconds):
+            naps.append(seconds)
+            self.server.refuse = len(naps) < 2
+        built.run(0, sleep=sleep, keep_going=lambda: len(naps) < 3)
+        self.assertEqual([kind for kind in events if kind != "history"], ["unreachable", "live"])
+
+    def test_the_max_bars_limit_is_said_only_when_it_cuts_the_history(self):
+        class Limited(FakeTerminal):
+            def max_bars(self):
+                return 100_000
+        def reported(history_bars):
+            events = []
+            terminal = Limited({"EURUSD": minute_bars(utc(2026, 1, 15), 3)})
+            bridge.start(self.settings(history_bars=history_bars), self.logs.append,
+                         terminal=terminal, report=lambda kind, data: events.append((kind, data)))
+            return [data for kind, data in events if kind == "max_bars"]
+        self.assertEqual(reported(None), [{"limit": 100_000}])
+        self.assertEqual(reported(500_000), [{"limit": 100_000}])
+        self.assertEqual(reported(50_000), [])
+
+    def test_names_with_spaces_and_old_lists_written_with_spaces(self):
+        terminal = FakeTerminal({"US 30": minute_bars(utc(2026, 1, 15), 3),
+                                 "EURUSD": minute_bars(utc(2026, 1, 15), 3),
+                                 "GBPUSD": minute_bars(utc(2026, 1, 15), 3)})
+        bridge.start(self.settings(symbols=["US 30", "EURUSD GBPUSD"]), self.logs.append,
+                     terminal=terminal)
+        self.assertEqual(sorted(self.server.symbols), ["EURUSD", "GBPUSD", "US_30"])
 
     def test_named_symbols_win_over_the_market_watch(self):
         terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3),

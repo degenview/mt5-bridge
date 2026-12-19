@@ -5,7 +5,7 @@
 //+------------------------------------------------------------------+
 #property copyright "DegenView"
 #property link      "https://github.com/degenview/mt5-bridge"
-#property version   "1.00"
+#property version   "1.10"
 #property description "Sends candles to a DegenView push source on this computer, where they are"
 #property description "charted as CUSTOM:<NAME> symbols. Uses no trading functions."
 #property description "Allow the URL under Tools > Options > Expert Advisors > Allow WebRequest."
@@ -30,7 +30,7 @@ input double          InpStandardHours = 2.0;   // Server clock: hours ahead of 
 input ENUM_DAYLIGHT   InpDaylight      = DAYLIGHT_US; // Server clock: which daylight saving it follows
 input string          InpSymbols       = "";    // Symbols, comma separated (empty: Market Watch)
 input ENUM_TIMEFRAMES InpTimeframe     = PERIOD_M1; // Candle length to send
-input int             InpHistoryBars   = 50000; // Bars of history sent the first time
+input int             InpHistoryBars   = 0;     // Most bars of history a symbol (0: all there is)
 input ENUM_VOLUME_KIND InpVolume       = BRIDGE_VOLUME_TICK; // Volume to send
 input string          InpPrefix        = "";    // Put in front of every code, e.g. MT5_
 input string          InpMap           = "";    // Own names: XAUUSD.r=GOLD,US30.cash=DOW
@@ -39,6 +39,9 @@ input int             InpPollMs        = 1000;  // Milliseconds between polls
 //--- limits and constants
 #define BATCH_BARS    1000   // bars a request: the API takes 10,000, and a long text is slow to build
 #define TICK_BUDGET_MS 400   // the most one timer event spends sending history
+#define HISTORY_PAGE  50000  // bars read from the terminal at a time
+#define OLDER_WAIT_MS 2000   // given to the terminal to fetch older bars before there are none
+#define UNLIMITED_BARS 100000000   // what "Max bars in chart: Unlimited" reads as
 #define OVERLAP_BARS  3      // bars re-sent behind DegenView's newest, to finish a half-finished one
 #define REQUEST_MS    15000
 #define MAX_RETRY_MS  30000
@@ -55,9 +58,14 @@ struct Series
   };
 
 Series g_series[];
-MqlRates g_pending[];      // history being sent, oldest first
-int    g_pending_at   = 0; // the next bar of g_pending to send
+MqlRates g_pending[];      // the bars being sent, oldest first
+int    g_pending_at   = 0; // how many of g_pending are sent
 int    g_pending_for  = -1; // the series g_pending belongs to, or -1
+bool   g_newest_first = false; // older pages go newest first, so what DegenView holds has no hole
+datetime g_before     = 0; // the next older page opens before this (0: the newest bars)
+long   g_room         = 0; // bars of history still wanted
+int    g_history      = 0; // bars of this series loaded so far
+uint   g_empty_at     = 0; // GetTickCount() when the terminal first had no older bars, or 0
 long   g_step_ms     = 60000;   // candle length in milliseconds, for the overlap
 bool   g_stopped     = false;   // the token was refused: nothing more to try
 bool   g_down        = false;   // DegenView was not reachable
@@ -410,8 +418,36 @@ string Definition(const Series &series)
    return json + "}";
   }
 
-// Registers the series and loads what DegenView is missing into g_pending, to be sent a few
-// batches at a time. WAITING: the terminal has not loaded this symbol's history yet.
+// Loads into g_pending the next older page of the series being sent. False: the terminal has no
+// older bars (or not yet), or as many as were asked for are loaded.
+bool LoadPage()
+  {
+   ArrayFree(g_pending);
+   g_pending_at = 0;
+   g_newest_first = true;
+   if(g_room <= 0)
+      return false;
+   int size = (int)MathMin((long)HISTORY_PAGE, g_room);
+   string symbol = g_series[g_pending_for].broker;
+   int got = (g_before == 0) ? CopyRates(symbol, InpTimeframe, 0, size, g_pending)
+             : CopyRates(symbol, InpTimeframe, g_before - 1, size, g_pending);
+   while(got > 0 && g_before > 0 && g_pending[got - 1].time >= g_before)
+      got--;
+   if(got <= 0)
+     {
+      ArrayFree(g_pending);
+      return false;
+     }
+   ArrayResize(g_pending, got);
+   g_before = g_pending[0].time;
+   g_room -= got;
+   g_history += got;
+   return true;
+  }
+
+// Registers the series and starts loading what DegenView is missing, to be sent a few batches at a
+// time: what is new since its newest bar, then whatever the terminal has before its oldest one.
+// WAITING: the terminal has not loaded this symbol's history yet.
 Outcome Sync(const int index)
   {
    Series series = g_series[index];
@@ -440,52 +476,77 @@ Outcome Sync(const int index)
 
    ArraySetAsSeries(g_pending, false);   // oldest first
    long count = JsonInt(answer, "count", 0);
+   long first_ms = JsonInt(answer, "first", -1);
    long last_ms = JsonInt(answer, "last", -1);
-   int got;
-   if(count > 0 && last_ms >= 0)
+   g_pending_for = index;
+   g_before = 0;
+   g_history = 0;
+   g_empty_at = 0;
+   g_room = InpHistoryBars > 0 ? InpHistoryBars : LONG_MAX;
+   if(count > 0 && first_ms >= 0 && last_ms >= 0)
      {
       datetime from = ToServer((datetime)(last_ms / 1000)) - (datetime)(OVERLAP_BARS * (g_step_ms / 1000));
-      got = CopyRates(series.broker, InpTimeframe, from, TimeTradeServer() + 2 * 86400, g_pending);
+      ArrayFree(g_pending);
+      g_pending_at = 0;
+      g_newest_first = false;
+      if(CopyRates(series.broker, InpTimeframe, from, TimeTradeServer() + 2 * 86400, g_pending) <= 0)
+        {
+         g_pending_for = -1;
+         return WAITING;
+        }
+      g_before = ToServer((datetime)(first_ms / 1000));
+      g_room -= count;
      }
    else
-      got = CopyRates(series.broker, InpTimeframe, 0, InpHistoryBars, g_pending);
-   if(got <= 0)
-      return WAITING;   // the terminal downloads history for a symbol it has not opened
-   g_pending_at = 0;
-   g_pending_for = index;
-   PrintFormat("DegenViewBridge: %s -> CUSTOM:%s, sending %d bars", series.broker, series.code, got);
+      if(!LoadPage())
+        {
+         g_pending_for = -1;
+         return WAITING;   // the terminal downloads history for a symbol it has not opened
+        }
+   PrintFormat("DegenViewBridge: %s -> CUSTOM:%s, sending %d bars and any older ones",
+               series.broker, series.code, ArraySize(g_pending));
    return SENT;
   }
 
 // Sends the next batches of the history being loaded, for at most TICK_BUDGET_MS.
 Outcome Drain()
   {
+   int index = g_pending_for;
    int total = ArraySize(g_pending);
    uint started = GetTickCount();
    while(g_pending_at < total)
      {
-      int to = MathMin(g_pending_at + BATCH_BARS, total);
-      Outcome outcome = SendBatch(g_series[g_pending_for], g_pending, g_pending_at, to);
+      int size = MathMin(BATCH_BARS, total - g_pending_at);
+      int from = g_newest_first ? total - g_pending_at - size : g_pending_at;
+      Outcome outcome = SendBatch(g_series[index], g_pending, from, from + size);
       if(outcome != SENT)
          return outcome;
-      g_pending_at = to;
+      g_pending_at += size;
       if(GetTickCount() - started > TICK_BUDGET_MS)
          break;
      }
-   if(g_pending_at >= total)
+   if(g_pending_at < total)
+      return SENT;
+   if(total > 0 && (!g_series[index].have_sent || g_pending[total - 1].time >= g_series[index].last_sent.time))
      {
-      int index = g_pending_for;
-      if(total > 0)
-        {
-         g_series[index].last_sent = g_pending[total - 1];
-         g_series[index].have_sent = true;
-        }
-      g_series[index].synced = true;
-      PrintFormat("DegenViewBridge: %s sent, %d bars", g_series[index].broker, total);
-      ArrayFree(g_pending);
-      g_pending_at = 0;
-      g_pending_for = -1;
+      g_series[index].last_sent = g_pending[total - 1];
+      g_series[index].have_sent = true;
      }
+   if(LoadPage())
+     {
+      g_empty_at = 0;
+      return SENT;
+     }
+   if(g_room > 0)   // the terminal may still be fetching older bars from the broker
+     {
+      if(g_empty_at == 0)
+         g_empty_at = GetTickCount();
+      if(GetTickCount() - g_empty_at < OLDER_WAIT_MS)
+         return SENT;
+     }
+   g_series[index].synced = true;
+   PrintFormat("DegenViewBridge: %s sent, %d bars of history", g_series[index].broker, g_history);
+   g_pending_for = -1;
    return SENT;
   }
 
@@ -598,6 +659,10 @@ int OnInit()
       Print("DegenViewBridge: WARNING ", g_series[0].broker, "'s newest tick is ", DoubleToString(measured / 3600.0, 1),
             " h from UTC but the inputs say ", DoubleToString(OffsetAtUtc(TimeGMT()) / 3600.0, 1),
             " h. If the market is open, every bar is shifted: check the server clock inputs.");
+
+   long limit = TerminalInfoInteger(TERMINAL_MAXBARS);
+   if(limit > 0 && limit < UNLIMITED_BARS)
+      PrintFormat("DegenViewBridge: MetaTrader keeps %d bars a chart, so no more than that is sent. For all the history: Tools > Options > Charts > Max bars in chart > Unlimited, then restart MetaTrader.", (int)limit);
 
    EventSetMillisecondTimer(MathMax(250, InpPollMs));
    Status(IntegerToString(ArraySize(g_series)) + " symbols, starting");
