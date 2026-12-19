@@ -37,6 +37,9 @@ BATCH = 5000
 OVERLAP_BARS = 3
 # What a terminal that is still downloading history is given to answer, in seconds.
 HISTORY_WAIT = 20.0
+HISTORY_PAGE = 50_000  # bars read from the terminal at a time
+OLDER_WAIT = 2.0  # given to the terminal to fetch older bars before there are taken to be none
+UNLIMITED_BARS = 100_000_000  # what "Max bars in chart: Unlimited" reads as
 
 
 # ---------------------------------------------------------------------------------------------
@@ -202,6 +205,15 @@ class Terminal:
         """The newest `count` bars, oldest first."""
         raise NotImplementedError
 
+    def before(self, name: str, timeframe: str, server_s: Optional[int], count: int) -> List[Bar]:
+        """The newest `count` bars opening before `server_s` (None: the newest of all), oldest
+        first. Fewer or none where the terminal has no more."""
+        raise NotImplementedError
+
+    def max_bars(self) -> Optional[int]:
+        """The most bars the terminal keeps of a chart, if it says."""
+        return None
+
     def since(self, name: str, timeframe: str, from_server_s: int) -> List[Bar]:
         """The bars opening at or after `from_server_s`, oldest first."""
         raise NotImplementedError
@@ -264,9 +276,9 @@ class Mt5Terminal(Terminal):
             for r in rows
         ]
 
-    def _wait_for(self, fetch: Callable[[], object]) -> List[Bar]:
+    def _wait_for(self, fetch: Callable[[], object], wait: float = HISTORY_WAIT) -> List[Bar]:
         """A symbol never opened has no history until the terminal has downloaded it: ask again."""
-        deadline = time.monotonic() + HISTORY_WAIT
+        deadline = time.monotonic() + wait
         while True:
             bars = self._bars(fetch())
             if bars or time.monotonic() >= deadline:
@@ -276,6 +288,18 @@ class Mt5Terminal(Terminal):
     def newest(self, name: str, timeframe: str, count: int) -> List[Bar]:
         tf = self._timeframe(timeframe)
         return self._wait_for(lambda: self.mt5.copy_rates_from_pos(name, tf, 0, count))
+
+    def before(self, name: str, timeframe: str, server_s: Optional[int], count: int) -> List[Bar]:
+        if server_s is None:
+            return self.newest(name, timeframe, count)
+        tf = self._timeframe(timeframe)
+        bars = self._wait_for(lambda: self.mt5.copy_rates_from(name, tf, server_s - 1, count),
+                              OLDER_WAIT)
+        return [bar for bar in bars if bar.time < server_s]
+
+    def max_bars(self) -> Optional[int]:
+        info = self.mt5.terminal_info()
+        return info.maxbars if info else None
 
     def since(self, name: str, timeframe: str, from_server_s: int) -> List[Bar]:
         # Plain integers, never datetimes: the package converts those with the computer's time
@@ -368,7 +392,7 @@ class Bridge:
         client: Client,
         rule: TimeRule,
         timeframe: str = "M1",
-        history_bars: int = 50_000,
+        history_bars: Optional[int] = None,
         volume: str = "tick",
         prefix: str = "",
         overrides: Optional[Dict[str, str]] = None,
@@ -462,45 +486,58 @@ class Bridge:
             "volume": volume,
         }
 
+    def _post(self, series: Series, bars: Sequence[Bar]) -> None:
+        self.client.call("POST", "/v1/observations", {
+            "symbol": series.code,
+            "observations": [self._observation(bar) for bar in bars],
+        })
+
     def _send(self, series: Series, bars: Sequence[Bar]) -> None:
         for start in range(0, len(bars), BATCH):
-            chunk = bars[start:start + BATCH]
-            self.client.call("POST", "/v1/observations", {
-                "symbol": series.code,
-                "observations": [self._observation(bar) for bar in chunk],
-            })
+            self._post(series, bars[start:start + BATCH])
         if bars:
             series.last_sent = bars[-1]
 
-    def sync(self, series: Series) -> None:
-        """Registers the series and brings DegenView level with the terminal: the whole history
-        the first time, afterwards what is missing (a few bars back, to finish a half-finished one,
-        and what is older than the oldest bar held, when more history was asked for since)."""
+    def _send_older(self, series: Series, before: Optional[int], room: Optional[int],
+                    keep_going: Callable[[], bool]) -> int:
+        """Sends the bars opening before `before`, all the terminal has or `room` of them, newest
+        first: what DegenView holds stays one piece, so a run cut short is carried on from there."""
+        sent = 0
+        while keep_going() and (room is None or sent < room):
+            size = HISTORY_PAGE if room is None else min(HISTORY_PAGE, room - sent)
+            page = self.terminal.before(series.broker_name, self.timeframe, before, size)
+            if not page:
+                break
+            for end in range(len(page), 0, -BATCH):
+                self._post(series, page[max(end - BATCH, 0):end])
+            if before is None:
+                series.last_sent = page[-1]
+            before = page[0].time
+            sent += len(page)
+        return sent
+
+    def sync(self, series: Series, keep_going: Callable[[], bool] = lambda: True) -> None:
+        """Registers the series and brings DegenView level with the terminal: what is new since
+        its newest bar (a few bars back, to finish a half-finished one), and whatever the terminal
+        has before its oldest one."""
         self.client.call("PUT", f"/v1/symbols/{series.code}", self._definition(series))
         held = self.client.call("GET", f"/v1/symbols/{series.code}/availability")
-        first_ms, last_ms = held.get("first"), held.get("last")
-        if held.get("count") and last_ms is not None:
-            step = _timeframe_seconds(self.timeframe)
-            from_server = self.rule.to_server(last_ms // 1000) - OVERLAP_BARS * step
-            older: List[Bar] = []
-            # A series with as many bars as were asked for needs none of the older ones.
-            if held["count"] < self.history_bars:
-                older = [
-                    bar for bar in self.terminal.newest(series.broker_name, self.timeframe,
-                                                        self.history_bars)
-                    if bar.time < from_server and self.rule.to_utc(bar.time) * 1000 < first_ms
-                ]
-            recent = self.terminal.since(series.broker_name, self.timeframe, from_server)
-            bars = older + recent
-            what = f"{len(recent)} bars since {_stamp(last_ms // 1000)}"
-            if older:
-                what += f", {len(older)} older than what DegenView had"
-        else:
-            bars = self.terminal.newest(series.broker_name, self.timeframe, self.history_bars)
-            what = f"{len(bars)} bars of history"
-        self._send(series, bars)
+        count = held.get("count") or 0
+        before = None
+        if count:
+            step = _timeframe_seconds(self.timeframe) * OVERLAP_BARS
+            recent = self.terminal.since(series.broker_name, self.timeframe,
+                                         self.rule.to_server(held["last"] // 1000) - step)
+            self._send(series, recent)
+            self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {len(recent)} bars since "
+                     f"{_stamp(held['last'] // 1000)}")
+            before = self.rule.to_server(held["first"] // 1000)
+        room = None if self.history_bars is None else self.history_bars - count
+        older = self._send_older(series, before, room, keep_going)
         series.synced = True
-        self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {what}")
+        if older:
+            self.log(f"{series.broker_name} -> CUSTOM:{series.code}: {older} bars of "
+                     f"{'older ' if count else ''}history")
 
     def poll(self, series: Series) -> int:
         """Sends what the terminal has that DegenView may not: the forming bar and any new one."""
@@ -513,10 +550,10 @@ class Bridge:
         self._send(series, bars)
         return len(bars)
 
-    def step(self) -> None:
+    def step(self, keep_going: Callable[[], bool] = lambda: True) -> None:
         for series in self.series:
             if not series.synced:
-                self.sync(series)
+                self.sync(series, keep_going)
             else:
                 self.poll(series)
 
@@ -527,7 +564,7 @@ class Bridge:
         down = False
         while keep_going():
             try:
-                self.step()
+                self.step(keep_going)
                 if down:
                     self.log("DegenView is back")
                 down = False
@@ -598,8 +635,9 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         "terminal's Market Watch)")
     parser.add_argument("--timeframe", default="M1", choices=sorted(TIMEFRAMES, key=list(TIMEFRAMES).index),
                         help="candle length to send (default M1; DegenView builds longer ones)")
-    parser.add_argument("--history-bars", type=int, default=50_000,
-                        help="bars of history DegenView is given (default 50000)")
+    parser.add_argument("--history-bars", type=int,
+                        help="at most this many bars of history a symbol (default: all the "
+                             "terminal has)")
     parser.add_argument("--volume", choices=("tick", "real"), default="tick",
                         help="which volume to send (default tick: forex has no real volume)")
     parser.add_argument("--prefix", default="", help="put in front of every code, e.g. MT5_")
@@ -641,7 +679,7 @@ class Settings:
     server_time: str                   # a rule, or "auto"
     symbols: List[str] = dataclasses.field(default_factory=list)   # empty: the Market Watch
     timeframe: str = "M1"
-    history_bars: int = 50_000
+    history_bars: Optional[int] = None  # None: all the terminal has
     volume: str = "tick"
     prefix: str = ""
     overrides: Dict[str, str] = dataclasses.field(default_factory=dict)
@@ -695,6 +733,11 @@ def start(settings: Settings, log: Callable[[str], None] = print,
         warning = bridge.check_clock()
         if warning:
             log(f"WARNING: {warning}")
+        limit = terminal.max_bars()
+        if limit and limit < UNLIMITED_BARS:
+            log(f"MetaTrader keeps {limit:,} bars a chart, so no more than that is sent. For all "
+                "the history: in MetaTrader, Tools > Options > Charts > Max bars in chart > "
+                "Unlimited, then restart MetaTrader and this program.")
         try:
             bridge.run(settings.interval, settings.once, keep_going=keep_going)
         except ApiError as error:

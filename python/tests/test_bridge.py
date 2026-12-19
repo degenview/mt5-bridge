@@ -132,6 +132,9 @@ class FakeTerminal(bridge.Terminal):
     def newest(self, name, timeframe, count):
         return self.bars[name][-count:]
 
+    def before(self, name, timeframe, server_s, count):
+        return [bar for bar in self.bars[name] if server_s is None or bar.time < server_s][-count:]
+
     def since(self, name, timeframe, from_server_s):
         return [bar for bar in self.bars[name] if bar.time >= from_server_s]
 
@@ -254,14 +257,25 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(sum(len(body["observations"]) for body in sent), 34)
         self.assertEqual(len(self.server.posted("EURUSD")), 130)
 
-    def test_more_history_asked_later_sends_the_older_bars_once(self):
+    def test_all_the_history_is_sent_a_page_at_a_time_newest_first(self):
         first = utc(2026, 1, 15, 10)
         terminal = FakeTerminal({"EURUSD": minute_bars(first, 500)})
-        self.make(terminal, history_bars=100).step()
-        self.assertEqual(len(self.server.posted("EURUSD")), 100)
-        terminal.bars["EURUSD"] += minute_bars(first + 60 * 500, 2)
+        with mock.patch.object(bridge, "HISTORY_PAGE", 200), mock.patch.object(bridge, "BATCH", 150):
+            self.make(terminal).step()
+        sent = [body["observations"] for method, _, body in self.server.requests if method == "POST"]
+        self.assertEqual(len(self.server.posted("EURUSD")), 500)
+        # Each request is older than the one before, so what is held never has a hole in it.
+        for newer, older in zip(sent, sent[1:]):
+            self.assertEqual(older[-1]["time"] + 60_000, newer[0]["time"])
+
+    def test_history_the_terminal_has_since_gained_is_sent_on_the_next_run(self):
+        first = utc(2026, 1, 15, 10)
+        everything = minute_bars(first, 500)
+        terminal = FakeTerminal({"EURUSD": everything[400:]})
+        self.make(terminal).step()
+        terminal.bars["EURUSD"] = everything + minute_bars(first + 60 * 500, 2)
         self.server.requests.clear()
-        self.make(terminal, history_bars=1000).step()
+        self.make(terminal).step()
         held = self.server.posted("EURUSD")
         self.assertEqual((len(held), min(held)), (502, first * 1000))
         sent = sum(len(body["observations"]) for method, _, body in self.server.requests
