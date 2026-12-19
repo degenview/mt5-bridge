@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import queue
+import threading
 import time
 import tkinter as tk
 import webbrowser
@@ -18,6 +19,7 @@ from typing import Dict, List, Optional, Tuple
 import degenview_mt5 as core
 import degenview_mt5_gui as gui
 import degenview_mt5_look as look
+import degenview_mt5_picker as picker
 from degenview_mt5_look import CARD, GREEN, ORANGE, RED, TEXT, TEXT2, TEXT3, WINDOW, hexa, mix
 
 TITLE = "DegenView MT5 Bridge"
@@ -66,6 +68,9 @@ class Window:
         self.applied: Optional[core.Settings] = None
         self.restart_pending = False
         self.save_job: Optional[str] = None
+        self.replies: "queue.Queue[tuple]" = queue.Queue()   # (callback, result) for Tk's thread
+        self.listing: Optional[threading.Thread] = None
+        self.picker: Optional[picker.SymbolPicker] = None
         self.dpi = look.window_dpi(root)
         self.look = look.Look(root, self.dpi / 96)
         self.top: Optional[tk.Frame] = None
@@ -195,9 +200,9 @@ class Window:
                  look.Picker(connection.inner, L, CARD, self.clocks, self.clock))
         self.divider(connection.inner)
         self.row(connection.inner, "Symbols",
-                 look.Field(connection.inner, L, CARD, self.symbols,
-                            placeholder="All of Market Watch"),
-                 "Broker names, separated by commas: EURUSD, XAUUSD")
+                 look.SymbolBox(connection.inner, L, CARD, self.symbols, gui.symbol_list,
+                                "All of Market Watch", self.choose_symbols),
+                 "Choose none to send everything in MetaTrader's Market Watch.")
 
         self.section(body, "Advanced")
         advanced = look.Card(body, L, WINDOW, pad=(16, 6))
@@ -432,6 +437,10 @@ class Window:
     def start(self) -> None:
         if self.worker is not None or not self.token.get().strip():
             return
+        if self.listing is not None and self.listing.is_alive():
+            # The picker's own connection to MetaTrader is still open: start once it closes.
+            self.root.after(200, self.start)
+            return
         self.save_now()
         self.applied = gui.to_settings(self.current())
         self.worker = gui.Worker(self.applied)
@@ -451,7 +460,59 @@ class Window:
         self.restart_pending = True
         self.stop()
 
+    # -- choosing symbols -------------------------------------------------------------------------
+
+    def choose_symbols(self) -> None:
+        if self.picker is not None:
+            return
+        self.picker = picker.SymbolPicker(self.root, self.look, gui.symbol_list(self.symbols.get()),
+                                          self.list_symbols, self.chosen_symbols)
+
+    def chosen_symbols(self, names: Optional[List[str]]) -> None:
+        self.picker = None
+        if names is None or names == gui.symbol_list(self.symbols.get()):
+            return
+        self.symbols.set(gui.symbol_text(names))
+        self.save_now()
+        if self.worker is not None and self.status.phase != "stopping":
+            self.add("New symbols chosen: starting again with them")
+            self.restart()
+
+    def list_symbols(self, reply) -> None:
+        """The terminal's symbols for the picker, to `reply` on Tk's thread. A running bridge
+        is asked, as it holds the terminal; otherwise a connection is opened just for this."""
+        def answer(result) -> None:
+            self.replies.put((reply, result))
+
+        worker = self.worker
+        if worker is not None and self.status.phase != "stopping":
+            def from_worker(result) -> None:
+                if isinstance(result, core.BridgeError) and str(result) == "stopped":
+                    self.replies.put((lambda _r: self.list_symbols(reply), None))
+                else:
+                    answer(result)
+            worker.ask(lambda terminal: terminal.all_symbols(), from_worker)
+            return
+        if self.listing is not None and self.listing.is_alive():
+            self.root.after(300, lambda: self.list_symbols(reply))
+            return
+        path = gui.to_settings(self.current()).terminal_path
+
+        def work() -> None:
+            try:
+                answer(core.list_symbols(path))
+            except Exception as error:
+                answer(error)
+        self.listing = threading.Thread(target=work, daemon=True)
+        self.listing.start()
+
     def poll(self) -> None:
+        while True:
+            try:
+                callback, result = self.replies.get_nowait()
+            except queue.Empty:
+                break
+            callback(result)
         worker = self.worker
         changed = False
         if worker is not None:

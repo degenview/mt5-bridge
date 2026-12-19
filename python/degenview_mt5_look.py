@@ -396,6 +396,52 @@ class Look:
             self.images[key] = photo(self.root, rows)
         return self.images[key]  # type: ignore[return-value]
 
+    def checkbox(self, state: str, behind: RGB) -> tk.PhotoImage:
+        """A 16 pt box: `none` an empty well, `all` a light plate with a check, `some` with a
+        dash. Neutral, like every control."""
+        key = ("checkbox", state, behind)
+        if key not in self.images:
+            size = self.px(16)
+            radius = self.px(4)
+            line = max(1.2, 1.5 * self.scale)
+            on = state != "none"
+            fill = TEXT if on else well_fill(behind)
+            edge = TEXT if on else well_border(behind, True)
+            mark_colour = (22, 22, 22)
+            marks = {"all": [(0.27, 0.52), (0.44, 0.69), (0.74, 0.34)],
+                     "some": [(0.3, 0.5), (0.7, 0.5)]}.get(state, [])
+            segments = [(a[0] * size, a[1] * size, b[0] * size, b[1] * size)
+                        for a, b in zip(marks, marks[1:])]
+            n = 4
+            rows = []
+            for j in range(size):
+                row = []
+                for i in range(size):
+                    total = [0.0, 0.0, 0.0]
+                    for a in range(n):
+                        for b in range(n):
+                            x, y = i + (a + 0.5) / n, j + (b + 0.5) / n
+                            dx = max(radius - x, 0, x - (size - radius))
+                            dy = max(radius - y, 0, y - (size - radius))
+                            d = math.hypot(dx, dy)
+                            if d > radius:
+                                colour = behind
+                            elif d > radius - self.line():
+                                colour = edge
+                            else:
+                                colour = fill
+                            if segments and min(_segment_distance(x, y, *seg)
+                                                for seg in segments) <= line / 2:
+                                colour = mark_colour
+                            total[0] += colour[0]
+                            total[1] += colour[1]
+                            total[2] += colour[2]
+                    row.append((round(total[0] / n / n), round(total[1] / n / n),
+                                round(total[2] / n / n)))
+                rows.append(row)
+            self.images[key] = photo(self.root, rows)
+        return self.images[key]  # type: ignore[return-value]
+
     def mark(self, height: int, colour: RGB, behind: RGB) -> tk.PhotoImage:
         key = ("mark", height, colour, behind)
         if key not in self.images:
@@ -656,6 +702,83 @@ class Field(tk.Canvas):
             self.tag_bind(item, "<Button-1>", self._toggle)
         self.itemconfigure(self.window, width=max(1, w - look.px(11) - right))
         self._placeholder()
+
+
+class SymbolBox(tk.Canvas):
+    """The chosen symbols in a well, as chips, as many as fit and then how many more, and
+    "Browse…" at the right. Empty, it says what that sends. A click, Return or Space opens the
+    picker (`command`)."""
+
+    def __init__(self, master: tk.Misc, look: Look, behind: RGB, variable: tk.StringVar,
+                 names: Callable[[str], List[str]], empty: str,
+                 command: Callable[[], None]) -> None:
+        self.look, self.behind, self.variable, self.names = look, behind, variable, names
+        self.empty, self.command = empty, command
+        super().__init__(master, bg=hexa(behind), highlightthickness=0, bd=0, takefocus=1,
+                         height=look.px(36), width=look.px(120), cursor="hand2")
+        self.well = well_fill(behind)
+        self.hovered = False
+        self.bind("<Configure>", lambda _e: self.redraw())
+        self.bind("<Enter>", lambda _e: self._hover(True))
+        self.bind("<Leave>", lambda _e: self._hover(False))
+        self.bind("<FocusIn>", lambda _e: self.redraw())
+        self.bind("<FocusOut>", lambda _e: self.redraw())
+        self.bind("<ButtonRelease-1>", lambda _e: self.command())
+        for key in ("<space>", "<Return>", "<KP_Enter>"):
+            self.bind(key, lambda _e: self.command() or "break")
+        self.trace = variable.trace_add("write", lambda *_: self.redraw())
+        self.bind("<Destroy>", self._forget, add="+")
+
+    def _forget(self, event) -> None:
+        if event.widget is self:
+            try:
+                self.variable.trace_remove("write", self.trace)
+            except tk.TclError:
+                pass
+
+    def _hover(self, on: bool) -> None:
+        self.hovered = on
+        self.redraw()
+
+    def redraw(self) -> None:
+        look = self.look
+        w, h = self.winfo_width(), self.winfo_height()
+        if w <= 1:
+            return
+        self.delete("all")
+        focused = self.focus_get() is self
+        round_rect(self, look, 0, 0, w, h, look.px(8), self.well, self.behind,
+                   well_border(self.behind, self.hovered, focused))
+        link = look.font("link")
+        browse = "Browse\u2026"
+        right = w - look.px(10)
+        self.create_text(right, h // 2, text=browse, anchor="e", font=link,
+                         fill=hexa(TEXT if self.hovered or focused else TEXT2))
+        room = right - link.measure(browse) - look.px(14)
+        names = self.names(self.variable.get())
+        x = look.px(6)
+        if not names:
+            self.create_text(look.px(11), h // 2, text=self.empty, anchor="w",
+                             font=look.font("body"), fill=hexa(TEXT3))
+            return
+        font = look.font("small")
+        chip_h = look.px(24)
+        pad, gap = look.px(8), look.px(5)
+        chip_fill = mix(self.well, TEXT, 0.12)
+        for index, name in enumerate(names):
+            more = len(names) - index - 1
+            tail = font.measure(f"+{more:,} more") + gap if more else 0
+            width = font.measure(name) + 2 * pad
+            if x + width + tail > room:
+                label = f"+{len(names) - index:,} more" if index else f"{len(names):,} symbols"
+                self.create_text(x + look.px(4), h // 2, text=label, anchor="w", font=font,
+                                 fill=hexa(TEXT2))
+                return
+            top = (h - chip_h) // 2
+            round_rect(self, look, x, top, x + width, top + chip_h, look.px(6), chip_fill,
+                       self.well)
+            self.create_text(x + pad, h // 2, text=name, anchor="w", font=font, fill=hexa(TEXT))
+            x += width + gap
 
 
 class Picker(tk.Canvas):

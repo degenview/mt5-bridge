@@ -188,11 +188,70 @@ class SymbolInfo:
     currency: str
 
 
+# Instrument groups for choosing symbols. A terminal's symbol path is hierarchical
+# ("Forex\\Majors\\EURUSD") and its first part names the group; brokers name them
+# differently, so several spellings fold into one group.
+CATEGORY_ALIASES = {
+    "forex": "Forex", "fx": "Forex", "currencies": "Forex",
+    "metals": "Commodities", "metal": "Commodities",
+    "commodities": "Commodities", "commodity": "Commodities",
+    "energy": "Commodities", "oil": "Commodities",
+    "crypto": "Crypto", "cryptocurrency": "Crypto", "cryptocurrencies": "Crypto",
+    "stocks": "Stocks", "stock": "Stocks", "shares": "Stocks",
+    "equities": "Stocks", "equity": "Stocks",
+    "etf": "ETF", "etfs": "ETF",
+    "indices": "Indices", "index": "Indices",
+    "futures": "Futures", "future": "Futures",
+    "bonds": "Bonds", "bond": "Bonds",
+}
+CATEGORY_ORDER = ("Forex", "Commodities", "Crypto", "Indices", "Stocks", "ETF", "Futures",
+                  "Bonds", "Other")
+
+
+def category_of(info: SymbolInfo) -> str:
+    """The group of a symbol from its terminal path: 'Forex\\Majors' is Forex, 'Metals' is
+    Commodities. A group not known here keeps its own name; no path is Other."""
+    top = info.path.replace("/", "\\").split("\\")[0].strip()
+    return CATEGORY_ALIASES.get(top.lower(), top or "Other")
+
+
+def group_symbols(infos: Iterable[SymbolInfo]) -> Dict[str, List[SymbolInfo]]:
+    """Symbols by group: the known groups in a fixed order, then the others by name, each
+    group's symbols by name."""
+    bucket: Dict[str, List[SymbolInfo]] = {}
+    for info in infos:
+        bucket.setdefault(category_of(info), []).append(info)
+    known = [name for name in CATEGORY_ORDER if name in bucket]
+    others = sorted((name for name in bucket if name not in CATEGORY_ORDER), key=str.lower)
+    return {name: sorted(bucket[name], key=lambda i: i.name.lower()) for name in known + others}
+
+
+def expand_names(names: Sequence[str], known: Iterable[str]) -> List[str]:
+    """Symbol names as the user gave them. A name with spaces in it ("US 30", "Volatility 75
+    Index") is one name when the terminal has it; otherwise it is a list written with spaces
+    ("EURUSD GBPUSD", how older versions were told to accept them)."""
+    have = set(known)
+    expanded: List[str] = []
+    for name in names:
+        name = name.strip()
+        if not name:
+            continue
+        if name in have or len(name.split()) == 1:
+            expanded.append(name)
+        else:
+            expanded.extend(name.split())
+    return list(dict.fromkeys(expanded))
+
+
 class Terminal:
     """What the bridge needs from MetaTrader 5. [`Mt5Terminal`] is the real one."""
 
     def market_watch(self) -> List[str]:
         raise NotImplementedError
+
+    def all_symbols(self) -> List[SymbolInfo]:
+        """Every symbol the terminal knows, the Market Watch among them, to choose from."""
+        return [info for info in (self.symbol(name) for name in self.market_watch()) if info]
 
     def symbol(self, name: str) -> Optional[SymbolInfo]:
         raise NotImplementedError
@@ -246,6 +305,11 @@ class Mt5Terminal(Terminal):
 
     def market_watch(self) -> List[str]:
         return [s.name for s in (self.mt5.symbols_get() or []) if s.visible]
+
+    def all_symbols(self) -> List[SymbolInfo]:
+        return [SymbolInfo(name=s.name, description=s.description, path=s.path, digits=s.digits,
+                           tick_size=s.trade_tick_size or s.point, currency=s.currency_profit)
+                for s in (self.mt5.symbols_get() or [])]
 
     def symbol(self, name: str) -> Optional[SymbolInfo]:
         if not self.mt5.symbol_select(name, True):
@@ -720,17 +784,30 @@ class Settings:
     once: bool = False
 
 
+def list_symbols(terminal_path: Optional[str] = None) -> List[SymbolInfo]:
+    """Every symbol a terminal knows, from a connection opened for this call. Raises
+    BridgeError when the terminal cannot be reached."""
+    terminal = Mt5Terminal(terminal_path)
+    try:
+        return terminal.all_symbols()
+    finally:
+        terminal.close()
+
+
 def start(settings: Settings, log: Callable[[str], None] = print,
           keep_going: Callable[[], bool] = lambda: True,
           terminal: Optional[Terminal] = None,
-          report: Optional[Callable[[str, dict], None]] = None) -> None:
+          report: Optional[Callable[[str, dict], None]] = None,
+          ready: Optional[Callable[[Terminal], None]] = None) -> None:
     """Connects to the terminal and DegenView and sends until `keep_going` says stop. Raises
     BridgeError for what the user can fix.
 
     `log` gets lines for people; `report` gets the same progress as (kind, data) for a window to
     show, kind one of: connecting, connected, clock {rule}, symbols {count}, clock_warning {text},
     max_bars {limit}, history {symbol, index, total, bars}, live {symbols}, updated {bars},
-    unreachable {error}. After unreachable, history and live follow as DegenView is caught up."""
+    unreachable {error}. After unreachable, history and live follow as DegenView is caught up.
+    `ready` is handed the terminal once it is open; it is only to be used from inside
+    `keep_going`, which runs on the bridge's thread."""
     report = report or _ignore
     if not settings.token.strip():
         raise BridgeError(
@@ -744,8 +821,12 @@ def start(settings: Settings, log: Callable[[str], None] = print,
         terminal = Mt5Terminal(settings.terminal_path)
         log("Connected to MetaTrader 5")
     report("connected", {})
+    if ready is not None:
+        ready(terminal)
     try:
         names = settings.symbols or terminal.market_watch()
+        if any(len(name.split()) > 1 for name in names):
+            names = expand_names(names, (info.name for info in terminal.all_symbols()))
         if not names:
             raise BridgeError("No symbols: show some in the terminal's Market Watch (View > "
                               "Market Watch) or name them.")

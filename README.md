@@ -33,6 +33,13 @@ The easiest way. No Python, no files to copy into MetaTrader, no URL to allow in
 3. Run `DegenViewMT5Bridge.exe` (from the latest release, or from the
    *Build Windows app* workflow), paste the token on its Settings page and press Start.
 
+Under **Symbols**, **Browse…** lists every symbol the terminal knows, grouped (Forex, Commodities,
+Crypto, Indices, Stocks and so on) and searchable by name or description: tick the ones to send, or
+a whole group of what the search shows. With none ticked, everything in MetaTrader's Market Watch is
+sent. It works while the bridge runs, which then starts again with the new choice. Names with spaces
+in them (`US 30`, `Volatility 75 Index`) are kept whole; a name MetaTrader does not list can be typed
+into the search and added.
+
 The window shows what the bridge is doing (connecting, sending history, live, waiting for DegenView,
 or why it stopped) and what you need to do, such as raising MetaTrader's Max bars in chart; its
 Activity page keeps the log. It reads the clock from a live price when the market is open ("Detect

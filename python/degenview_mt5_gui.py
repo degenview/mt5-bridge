@@ -90,7 +90,15 @@ def save(path: str, values: Dict[str, object]) -> None:
 
 
 def symbol_list(text: str) -> List[str]:
-    return [part.strip() for part in text.replace(";", ",").replace(" ", ",").split(",") if part.strip()]
+    """The names in the Symbols setting: separated by commas (or semicolons, or lines), so a
+    name with spaces in it stays whole. A list written with spaces is split by the bridge,
+    which knows the terminal's names (core.expand_names)."""
+    parts = text.replace(";", ",").replace("\n", ",").split(",")
+    return list(dict.fromkeys(part.strip() for part in parts if part.strip()))
+
+
+def symbol_text(names: List[str]) -> str:
+    return ", ".join(names)
 
 
 def to_settings(values: Dict[str, object]) -> core.Settings:
@@ -115,6 +123,35 @@ class Worker:
         self.lines: "queue.Queue[tuple]" = queue.Queue()
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
+        self.terminal: Optional[core.Terminal] = None
+        self.jobs: "queue.Queue[tuple]" = queue.Queue()
+        self.finished = False
+        self.lock = threading.Lock()
+
+    def ask(self, job, reply) -> None:
+        """Runs `job(terminal)` on the bridge's own thread, which holds the terminal (the
+        MetaTrader5 package has one connection a program), and hands `reply` its result, or
+        the BridgeError it raised. A run that ends first replies "stopped"."""
+        with self.lock:
+            if self.finished:
+                reply(core.BridgeError("stopped"))
+                return
+            self.jobs.put((job, reply))
+
+    def _keep_going(self) -> bool:
+        while self.terminal is not None:
+            try:
+                job, reply = self.jobs.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                reply(job(self.terminal))
+            except Exception as error:
+                reply(error if isinstance(error, core.BridgeError) else core.BridgeError(str(error)))
+        return not self.stopping.is_set()
+
+    def _ready(self, terminal: core.Terminal) -> None:
+        self.terminal = terminal
 
     def begin(self) -> None:
         self.thread.start()
@@ -126,13 +163,100 @@ class Worker:
         problem: Optional[str] = None
         try:
             core.start(self.settings, lambda line: self.lines.put(("log", line)),
-                       lambda: not self.stopping.is_set(),
-                       report=lambda kind, data: self.lines.put(("event", (kind, data))))
+                       self._keep_going,
+                       report=lambda kind, data: self.lines.put(("event", (kind, data))),
+                       ready=self._ready)
         except core.BridgeError as error:
             problem = str(error)
         except Exception as error:  # a bug: say so rather than vanish
             problem = f"Unexpected error: {error!r}"
+        with self.lock:
+            self.finished = True
+            self.terminal = None
+        while not self.jobs.empty():
+            self.jobs.get_nowait()[1](core.BridgeError("stopped"))
         self.lines.put(("done", problem))
+
+
+NOT_LISTED = "Not listed by MetaTrader"
+
+
+class SymbolChoice:
+    """What the symbol picker shows and keeps: the terminal's symbols by group, filtered by a
+    search, and the names chosen. A chosen name the terminal does not list stays chosen, in a
+    group of its own, until it is unticked."""
+
+    def __init__(self, infos: List[core.SymbolInfo], chosen: List[str]) -> None:
+        self.groups = core.group_symbols(infos)
+        listed = {info.name for info in infos}
+        missing = [name for name in chosen if name not in listed]
+        if missing:
+            self.groups = {NOT_LISTED: [core.SymbolInfo(name, "", "", 0, 0.0, "")
+                                        for name in missing], **self.groups}
+        self.chosen = set(chosen)
+        self.keys = {info.name: f"{info.name}\n{info.description}".lower()
+                     for members in self.groups.values() for info in members}
+        self.lowered = {name.lower() for name in self.keys}
+        self.query = ""
+        self.rows: List[Tuple[str, str, Optional[core.SymbolInfo]]] = []
+        self.filter("")
+
+    def filter(self, query: str) -> None:
+        """Rows for `query`: ("group", name, None) then ("symbol", group, info) for each group
+        with a match, groups in their fixed order. Every word must be in a name or description."""
+        self.query = query
+        words = query.lower().split()
+        rows: List[Tuple[str, str, Optional[core.SymbolInfo]]] = []
+        for group, members in self.groups.items():
+            shown = [info for info in members
+                     if all(word in self.keys[info.name] for word in words)] if words else members
+            if shown:
+                rows.append(("group", group, None))
+                rows.extend(("symbol", group, info) for info in shown)
+        self.rows = rows
+
+    def shown(self, group: str) -> List[str]:
+        return [info.name for kind, g, info in self.rows if kind == "symbol" and g == group and info]
+
+    def state(self, group: str) -> str:
+        """all, some or none of the group's shown symbols are chosen."""
+        names = self.shown(group)
+        count = sum(1 for name in names if name in self.chosen)
+        return "none" if count == 0 else "all" if count == len(names) else "some"
+
+    def toggle(self, name: str) -> None:
+        self.chosen ^= {name}
+
+    def toggle_group(self, group: str) -> None:
+        """Chooses every shown symbol of the group, or none when all were: never hidden ones."""
+        names = set(self.shown(group))
+        if self.state(group) == "all":
+            self.chosen -= names
+        else:
+            self.chosen |= names
+
+    def add(self, name: str) -> None:
+        """A name typed in the search that the terminal does not list."""
+        name = name.strip()
+        if not name:
+            return
+        if name not in self.keys:
+            missing = self.groups.get(NOT_LISTED, [])
+            self.groups = {NOT_LISTED: missing + [core.SymbolInfo(name, "", "", 0, 0.0, "")],
+                           **{g: m for g, m in self.groups.items() if g != NOT_LISTED}}
+            self.keys[name] = name.lower() + "\n"
+            self.lowered.add(name.lower())
+        self.chosen.add(name)
+        self.filter(self.query)
+
+    def listed(self, name: str) -> bool:
+        """Whether a name (in any case) is in the list, so need not be added."""
+        return name.strip().lower() in self.lowered
+
+    def result(self) -> List[str]:
+        """The chosen names in the order the picker shows them."""
+        return [info.name for members in self.groups.values() for info in members
+                if info.name in self.chosen]
 
 
 def plural(count: int, one: str, many: str) -> str:

@@ -60,10 +60,15 @@ class LogFileTests(unittest.TestCase):
 
 
 class ConversionTests(unittest.TestCase):
-    def test_symbols_split_on_commas_spaces_and_semicolons(self):
-        self.assertEqual(gui.symbol_list("EURUSD, XAUUSD;GBPUSD  US30"),
-                         ["EURUSD", "XAUUSD", "GBPUSD", "US30"])
+    def test_symbols_split_on_commas_and_semicolons_and_keep_spaces(self):
+        self.assertEqual(gui.symbol_list("EURUSD, XAUUSD;Volatility 75 Index\nUS 30, EURUSD"),
+                         ["EURUSD", "XAUUSD", "Volatility 75 Index", "US 30"])
         self.assertEqual(gui.symbol_list("  "), [])
+
+    def test_picked_names_reach_the_bridge_whole(self):
+        picked = ["US 30", "Volatility 75 Index", "EURUSD.r"]
+        built = gui.to_settings(dict(gui.DEFAULTS, symbols=gui.symbol_text(picked)))
+        self.assertEqual(built.symbols, picked)
 
     def test_settings_from_the_window(self):
         built = gui.to_settings(dict(gui.DEFAULTS, token=" dvpush_x ", symbols="EURUSD", url=" "))
@@ -82,6 +87,83 @@ class ConversionTests(unittest.TestCase):
     def test_every_clock_is_a_rule_the_core_knows(self):
         for *_, rule in gui.CLOCKS:
             self.assertTrue(rule == "auto" or core.TimeRule.parse(rule))
+
+
+def info(name, path="Forex\\Majors", description=""):
+    return core.SymbolInfo(name, description or f"{name} description", path, 5, 0.00001, "USD")
+
+
+class SymbolChoiceTests(unittest.TestCase):
+    def make(self, chosen=()):
+        return gui.SymbolChoice([
+            info("EURUSD", "Forex\\Majors", "Euro vs US Dollar"),
+            info("GBPUSD", "Forex\\Majors", "Pound vs US Dollar"),
+            info("XAUUSD", "Metals", "Gold vs US Dollar"),
+            info("US 30", "Indices", "Dow Jones"),
+            info("BTCUSD", "Crypto", "Bitcoin vs US Dollar"),
+        ], list(chosen))
+
+    def groups(self, choice):
+        return [group for kind, group, _ in choice.rows if kind == "group"]
+
+    def test_a_search_keeps_the_groups_in_their_order(self):
+        choice = self.make()
+        self.assertEqual(self.groups(choice), ["Forex", "Commodities", "Crypto", "Indices"])
+        choice.filter("us dollar")
+        self.assertEqual(self.groups(choice), ["Forex", "Commodities", "Crypto"])
+        self.assertEqual(choice.shown("Forex"), ["EURUSD", "GBPUSD"])
+        choice.filter("gold")
+        self.assertEqual(choice.rows, [("group", "Commodities", None),
+                                       ("symbol", "Commodities", choice.groups["Commodities"][0])])
+
+    def test_choosing_a_group_takes_only_what_the_search_shows(self):
+        choice = self.make()
+        choice.filter("euro")
+        choice.toggle_group("Forex")
+        self.assertEqual(choice.result(), ["EURUSD"])
+        self.assertEqual(choice.state("Forex"), "all")
+        choice.filter("")
+        self.assertEqual(choice.state("Forex"), "some")
+        choice.toggle_group("Forex")
+        self.assertEqual(choice.result(), ["EURUSD", "GBPUSD"])
+        choice.toggle_group("Forex")
+        self.assertEqual(choice.result(), [])
+
+    def test_a_chosen_name_the_terminal_does_not_list_stays_chosen(self):
+        choice = self.make(["EURUSD", "OLDNAME"])
+        self.assertEqual(self.groups(choice)[0], gui.NOT_LISTED)
+        self.assertEqual(choice.result(), ["OLDNAME", "EURUSD"])
+        choice.toggle("OLDNAME")
+        self.assertEqual(choice.result(), ["EURUSD"])
+
+    def test_a_typed_name_can_be_added(self):
+        choice = self.make()
+        choice.filter("Step Index")
+        self.assertEqual(choice.rows, [])
+        choice.add("Step Index")
+        self.assertEqual(choice.result(), ["Step Index"])
+        self.assertTrue(choice.listed("step index"))
+        self.assertTrue(choice.listed("us 30"))
+        self.assertEqual(self.groups(choice), [gui.NOT_LISTED])
+
+    def test_names_with_spaces_survive_the_settings_file(self):
+        choice = self.make()
+        choice.toggle("US 30")
+        choice.toggle("EURUSD")
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "settings.json")
+            gui.save(path, dict(gui.DEFAULTS, symbols=gui.symbol_text(choice.result())))
+            self.assertEqual(gui.to_settings(gui.load(path)).symbols, ["EURUSD", "US 30"])
+
+    def test_ten_thousand_symbols_filter_quickly(self):
+        import time
+        infos = [info(f"SYM{i:05d}", f"Group{i % 40}", f"Instrument number {i}") for i in range(10_000)]
+        started = time.perf_counter()
+        choice = gui.SymbolChoice(infos, ["SYM00042"])
+        for query in ("s", "sym0", "number 99", ""):
+            choice.filter(query)
+        self.assertLess(time.perf_counter() - started, 1.0)
+        self.assertEqual(len(choice.rows), 10_000 + 40)
 
 
 class StatusTests(unittest.TestCase):
@@ -162,6 +244,27 @@ class WorkerTests(unittest.TestCase):
             worker = gui.Worker(gui.to_settings(dict(gui.DEFAULTS, token="dvpush_x")))
             worker.run()
         self.assertEqual(self.last(worker), ("done", "Start MetaTrader first."))
+
+    def test_the_running_bridge_answers_questions_for_the_terminal(self):
+        terminal = mock.Mock()
+        terminal.all_symbols.return_value = ["EURUSD"]
+        worker = gui.Worker(gui.to_settings(dict(gui.DEFAULTS, token="dvpush_x")))
+        answers = []
+        worker.ask(lambda t: t.all_symbols(), answers.append)
+        self.assertTrue(worker._keep_going())
+        self.assertEqual(answers, [])            # no terminal yet: the question waits
+        worker._ready(terminal)
+        worker._keep_going()
+        self.assertEqual(answers, [["EURUSD"]])
+
+    def test_a_question_to_a_finished_run_is_answered_stopped(self):
+        with mock.patch.object(core, "Mt5Terminal", side_effect=core.BridgeError("no terminal")):
+            worker = gui.Worker(gui.to_settings(dict(gui.DEFAULTS, token="dvpush_x")))
+            answers = []
+            worker.ask(lambda t: t.all_symbols(), answers.append)
+            worker.run()
+            worker.ask(lambda t: t.all_symbols(), answers.append)
+        self.assertEqual([str(answer) for answer in answers], ["stopped", "stopped"])
 
     def test_progress_reaches_the_window(self):
         terminal = mock.Mock(side_effect=core.BridgeError("x"))

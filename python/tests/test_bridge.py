@@ -147,6 +147,58 @@ def minute_bars(first_server_s, count, base=1.1):
     ]
 
 
+def info(name, path, description=None):
+    return bridge.SymbolInfo(name, description or f"{name} desc", path, 5, 0.00001, "USD")
+
+
+class CategoryTests(unittest.TestCase):
+    def test_the_top_of_the_path_names_the_group(self):
+        self.assertEqual(bridge.category_of(info("EURUSD", "Forex\\Majors")), "Forex")
+        self.assertEqual(bridge.category_of(info("BTCUSD", "Crypto\\BTC")), "Crypto")
+        self.assertEqual(bridge.category_of(info("AAPL", "Stocks/NASDAQ/US")), "Stocks")
+
+    def test_aliases_fold_into_one_category(self):
+        self.assertEqual(bridge.category_of(info("XAUUSD", "Metals")), "Commodities")
+        self.assertEqual(bridge.category_of(info("USOIL", "Energy")), "Commodities")
+        self.assertEqual(bridge.category_of(info("BTCUSD", "Cryptocurrency")), "Crypto")
+        self.assertEqual(bridge.category_of(info("SP500", "Index")), "Indices")
+
+    def test_an_unknown_group_keeps_its_name_and_no_path_is_other(self):
+        self.assertEqual(bridge.category_of(info("ODD", "Options")), "Options")
+        self.assertEqual(bridge.category_of(info("X", "")), "Other")
+
+    def test_groups_are_ordered_with_known_first_and_sorted_within(self):
+        groups = bridge.group_symbols([
+            info("ZECUSD", "Crypto"), info("BTCUSD", "Crypto"), info("EURUSD", "Forex\\Majors"),
+            info("XAUUSD", "Metals"), info("AAA", "Options"), info("B", "binary"),
+        ])
+        self.assertEqual(list(groups), ["Forex", "Commodities", "Crypto", "binary", "Options"])
+        self.assertEqual([s.name for s in groups["Crypto"]], ["BTCUSD", "ZECUSD"])
+
+    def test_list_symbols_opens_and_closes_a_terminal(self):
+        infos = [info("EURUSD", "Forex\\Majors")]
+        calls = {"closed": False}
+
+        class Stub(bridge.Mt5Terminal):
+            def __init__(self, path=None):
+                self.mt5 = None
+
+            def close(self):
+                calls["closed"] = True
+
+            def all_symbols(self):
+                return infos
+
+        with mock.patch.object(bridge, "Mt5Terminal", Stub):
+            self.assertEqual(bridge.list_symbols(None), infos)
+        self.assertTrue(calls["closed"])
+
+    def test_a_name_with_spaces_is_one_name_when_the_terminal_has_it(self):
+        known = ["EURUSD", "GBPUSD", "US 30"]
+        self.assertEqual(bridge.expand_names(["US 30", "EURUSD GBPUSD", " XAUUSD "], known),
+                         ["US 30", "EURUSD", "GBPUSD", "XAUUSD"])
+
+
 class TimeRuleTests(unittest.TestCase):
     def convert(self, spec, *server):
         return bridge.TimeRule.parse(spec).to_utc(utc(*server))
@@ -521,6 +573,14 @@ class StartTests(unittest.TestCase):
         self.assertEqual(reported(None), [{"limit": 100_000}])
         self.assertEqual(reported(500_000), [{"limit": 100_000}])
         self.assertEqual(reported(50_000), [])
+
+    def test_names_with_spaces_and_old_lists_written_with_spaces(self):
+        terminal = FakeTerminal({"US 30": minute_bars(utc(2026, 1, 15), 3),
+                                 "EURUSD": minute_bars(utc(2026, 1, 15), 3),
+                                 "GBPUSD": minute_bars(utc(2026, 1, 15), 3)})
+        bridge.start(self.settings(symbols=["US 30", "EURUSD GBPUSD"]), self.logs.append,
+                     terminal=terminal)
+        self.assertEqual(sorted(self.server.symbols), ["EURUSD", "GBPUSD", "US_30"])
 
     def test_named_symbols_win_over_the_market_watch(self):
         terminal = FakeTerminal({"EURUSD": minute_bars(utc(2026, 1, 15), 3),
