@@ -105,7 +105,7 @@ what is missing and stops; `--token-file` reads the token from a file; `--help` 
   bars the terminal has gained. **Set Max bars in chart to Unlimited** (Tools ▸ Options ▸ Charts),
   then restart MetaTrader and the bridge: the default, 100,000, is about 70 days of M1 on forex. All
   of a broker's M1 history can be millions of bars and hundreds of megabytes a symbol; to send less,
-  give `--history-bars` or `InpHistoryBars`, or choose fewer symbols.
+  set **History bars** in the window (`--history-bars`, `InpHistoryBars`), or choose fewer symbols.
 - **Volume.** Tick volume (the number of price changes), which is all forex has. Stocks and futures
   can send real volume (`--volume real`, `InpVolume`).
 - **Calendar.** Symbols under `Forex` in the terminal's tree use DegenView's forex week; the rest are

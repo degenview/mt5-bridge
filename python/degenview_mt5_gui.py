@@ -30,6 +30,7 @@ DEFAULTS: Dict[str, object] = {
     "token": "",
     "clock": "auto",
     "symbols": "",
+    "history": "",
     "prefix": "MT5_",
     "terminal": "",
 }
@@ -82,12 +83,21 @@ def symbol_list(text: str) -> List[str]:
     return [part.strip() for part in text.replace(";", ",").replace(" ", ",").split(",") if part.strip()]
 
 
+def history_limit(text: str) -> Optional[int]:
+    """The "History bars" field: None (all there is) when empty or 0."""
+    digits = text.replace(",", "").replace(".", "").replace(" ", "")
+    if digits and not (digits.isascii() and digits.isdigit()):
+        raise ValueError("History bars must be a number, or empty for all of it.")
+    return int(digits or 0) or None
+
+
 def to_settings(values: Dict[str, object]) -> core.Settings:
     return core.Settings(
         url=str(values["url"]).strip() or core.DEFAULT_URL,
         token=str(values["token"]).strip(),
         server_time=str(values["clock"]),
         symbols=symbol_list(str(values["symbols"])),
+        history_bars=history_limit(str(values["history"])),
         prefix=str(values["prefix"]).strip(),
         terminal_path=str(values["terminal"]).strip().strip('"') or None,
     )
@@ -197,6 +207,7 @@ def main() -> None:
     token = tk.StringVar(value=str(values["token"]))
     clock = tk.StringVar(value=next((label for label, rule in CLOCKS if rule == values["clock"]), CLOCKS[0][0]))
     symbols = tk.StringVar(value=str(values["symbols"]))
+    history = tk.StringVar(value=str(values["history"]))
     url = tk.StringVar(value=str(values["url"]))
     prefix = tk.StringVar(value=str(values["prefix"]))
     terminal = tk.StringVar(value=str(values["terminal"]))
@@ -229,6 +240,12 @@ def main() -> None:
               text="Only when you run several MetaTrader 5 programs: the path of the one to use."
               ).grid(row=2, column=1, columnspan=3, sticky="w")
 
+    ttk.Label(advanced, text="History bars").grid(row=3, column=0, sticky="w", padx=(0, 10), pady=(4, 0))
+    ttk.Entry(advanced, textvariable=history, width=12).grid(row=3, column=1, sticky="w", pady=(4, 0))
+    ttk.Label(advanced, foreground="#555555",
+              text="At most this many bars for each symbol. Empty sends all MetaTrader has."
+              ).grid(row=4, column=1, columnspan=3, sticky="w")
+
     log = tk.Text(frame, height=10, state="disabled", wrap="word", relief="flat",
                   background="#f4f4f4", font=("Consolas", 9))
     log.grid(row=7, column=0, columnspan=2, sticky="nsew")
@@ -253,7 +270,7 @@ def main() -> None:
     def current() -> Dict[str, object]:
         rule = next((r for label, r in CLOCKS if label == clock.get()), "auto")
         return {"url": url.get(), "token": token.get(), "clock": rule,
-                "symbols": symbols.get(), "prefix": prefix.get(), "terminal": terminal.get()}
+                "symbols": symbols.get(), "history": history.get(), "prefix": prefix.get(), "terminal": terminal.get()}
 
     def poll() -> None:
         worker = state["worker"]
@@ -284,10 +301,15 @@ def main() -> None:
             return
         chosen = current()
         try:
+            settings = to_settings(chosen)
+        except ValueError as error:
+            status.set(str(error))
+            return
+        try:
             save(path, chosen)
         except OSError as error:
             add(f"Could not save settings: {error}")
-        worker = Worker(to_settings(chosen))
+        worker = Worker(settings)
         state["worker"] = worker
         button.configure(text="Stop")
         status.set("Connecting…")

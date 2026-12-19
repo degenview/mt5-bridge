@@ -72,6 +72,13 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(built.server_time, "auto")
         self.assertEqual(built.prefix, "MT5_")
 
+    def test_history_bars_field(self):
+        for text, limit in (("", None), ("0", None), ("250000", 250_000), (" 1,000,000 ", 1_000_000)):
+            self.assertEqual(gui.to_settings(dict(gui.DEFAULTS, history=text)).history_bars, limit, text)
+        for text in ("all", "-5", "1e6"):
+            with self.assertRaises(ValueError, msg=text):
+                gui.to_settings(dict(gui.DEFAULTS, history=text))
+
     def test_every_clock_is_a_rule_the_core_knows(self):
         for _, rule in gui.CLOCKS:
             self.assertTrue(rule == "auto" or core.TimeRule.parse(rule))
