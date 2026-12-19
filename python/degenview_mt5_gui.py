@@ -25,6 +25,16 @@ CLOCKS = [
     ("UTC", "utc"),
 ]
 
+# What the "History bars" list shows, and the most bars each entry sends for a symbol ("": all).
+# The window sends minute bars; the spans are forex ones.
+HISTORY = [
+    ("All MetaTrader has", ""),
+    ("1,000,000 (about 3 years of forex)", "1000000"),
+    ("500,000 (about 16 months of forex)", "500000"),
+    ("100,000 (about 3 months of forex)", "100000"),
+    ("50,000 (about 7 weeks of forex)", "50000"),
+]
+
 DEFAULTS: Dict[str, object] = {
     "url": core.DEFAULT_URL,
     "token": "",
@@ -83,21 +93,14 @@ def symbol_list(text: str) -> List[str]:
     return [part.strip() for part in text.replace(";", ",").replace(" ", ",").split(",") if part.strip()]
 
 
-def history_limit(text: str) -> Optional[int]:
-    """The "History bars" field: None (all there is) when empty or 0."""
-    digits = text.replace(",", "").replace(".", "").replace(" ", "")
-    if digits and not (digits.isascii() and digits.isdigit()):
-        raise ValueError("History bars must be a number, or empty for all of it.")
-    return int(digits or 0) or None
-
-
 def to_settings(values: Dict[str, object]) -> core.Settings:
+    history = str(values["history"])
     return core.Settings(
         url=str(values["url"]).strip() or core.DEFAULT_URL,
         token=str(values["token"]).strip(),
         server_time=str(values["clock"]),
         symbols=symbol_list(str(values["symbols"])),
-        history_bars=history_limit(str(values["history"])),
+        history_bars=int(history) if history and any(history == bars for _, bars in HISTORY) else None,
         prefix=str(values["prefix"]).strip(),
         terminal_path=str(values["terminal"]).strip().strip('"') or None,
     )
@@ -207,7 +210,8 @@ def main() -> None:
     token = tk.StringVar(value=str(values["token"]))
     clock = tk.StringVar(value=next((label for label, rule in CLOCKS if rule == values["clock"]), CLOCKS[0][0]))
     symbols = tk.StringVar(value=str(values["symbols"]))
-    history = tk.StringVar(value=str(values["history"]))
+    history = tk.StringVar(value=next((label for label, bars in HISTORY if bars == values["history"]),
+                                      HISTORY[0][0]))
     url = tk.StringVar(value=str(values["url"]))
     prefix = tk.StringVar(value=str(values["prefix"]))
     terminal = tk.StringVar(value=str(values["terminal"]))
@@ -241,9 +245,10 @@ def main() -> None:
               ).grid(row=2, column=1, columnspan=3, sticky="w")
 
     ttk.Label(advanced, text="History bars").grid(row=3, column=0, sticky="w", padx=(0, 10), pady=(4, 0))
-    ttk.Entry(advanced, textvariable=history, width=12).grid(row=3, column=1, sticky="w", pady=(4, 0))
+    ttk.Combobox(advanced, textvariable=history, state="readonly", width=36,
+                 values=[label for label, _ in HISTORY]).grid(row=3, column=1, sticky="w", pady=(4, 0))
     ttk.Label(advanced, foreground="#555555",
-              text="At most this many bars for each symbol. Empty sends all MetaTrader has."
+              text="For each symbol. MetaTrader's \"Max bars in chart\" setting still limits it."
               ).grid(row=4, column=1, columnspan=3, sticky="w")
 
     log = tk.Text(frame, height=10, state="disabled", wrap="word", relief="flat",
@@ -269,8 +274,9 @@ def main() -> None:
 
     def current() -> Dict[str, object]:
         rule = next((r for label, r in CLOCKS if label == clock.get()), "auto")
+        bars = next((b for label, b in HISTORY if label == history.get()), "")
         return {"url": url.get(), "token": token.get(), "clock": rule,
-                "symbols": symbols.get(), "history": history.get(), "prefix": prefix.get(), "terminal": terminal.get()}
+                "symbols": symbols.get(), "history": bars, "prefix": prefix.get(), "terminal": terminal.get()}
 
     def poll() -> None:
         worker = state["worker"]
@@ -301,15 +307,10 @@ def main() -> None:
             return
         chosen = current()
         try:
-            settings = to_settings(chosen)
-        except ValueError as error:
-            status.set(str(error))
-            return
-        try:
             save(path, chosen)
         except OSError as error:
             add(f"Could not save settings: {error}")
-        worker = Worker(settings)
+        worker = Worker(to_settings(chosen))
         state["worker"] = worker
         button.configure(text="Stop")
         status.set("Connecting…")
