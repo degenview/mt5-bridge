@@ -945,63 +945,144 @@ class Button(tk.Canvas):
         self.create_text(w // 2, h // 2, text=self.text, font=look.font("button"), fill=hexa(label))
 
 
-class Disclosure(tk.Canvas):
-    """A row that opens and closes the group under it: a bare chevron, a title and a detail at
-    the right. Return and Space toggle it."""
+class Segmented(tk.Canvas):
+    """DegenView's outlined segmented control: a dark well with a hairline, the chosen segment
+    on a lighter plate in bold. Left and Right (or a click) choose; focus lightens the edge."""
 
-    def __init__(self, master: tk.Misc, look: Look, behind: RGB, title: str,
-                 variable: tk.BooleanVar, command: Callable[[], None]) -> None:
-        self.look, self.behind, self.title = look, behind, title
+    def __init__(self, master: tk.Misc, look: Look, behind: RGB, choices: Sequence[Tuple[str, str]],
+                 variable: tk.StringVar) -> None:
+        self.look, self.behind, self.choices, self.variable = look, behind, list(choices), variable
+        self.margin = 0  # focus lightens the well's edge, as in a field
+        self.segment = max(look.font("strong").measure(label) for label, _ in choices) + look.px(28)
+        self.hovered: Optional[int] = None
         super().__init__(master, bg=hexa(behind), highlightthickness=0, bd=0, takefocus=1,
-                         height=look.px(36), width=look.px(100))
-        self.variable, self.command = variable, command
-        self.detail = ""
-        self.hovered = False
+                         width=self.segment * len(self.choices) + 2 * look.px(3) + 2 * self.margin,
+                         height=look.px(30) + 2 * self.margin)
         self.bind("<Configure>", lambda _e: self.redraw())
-        self.bind("<Enter>", lambda _e: self._hover(True))
-        self.bind("<Leave>", lambda _e: self._hover(False))
         self.bind("<FocusIn>", lambda _e: self.redraw())
         self.bind("<FocusOut>", lambda _e: self.redraw())
-        self.bind("<ButtonRelease-1>", lambda _e: self.toggle())
-        for key in ("<Return>", "<KP_Enter>", "<space>"):
-            self.bind(key, lambda _e: self.toggle() or "break")
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda _e: self._hover(None))
+        self.bind("<Button-1>", self._click)
+        self.bind("<Left>", lambda _e: self.step(-1) or "break")
+        self.bind("<Right>", lambda _e: self.step(1) or "break")
+        self.trace = variable.trace_add("write", lambda *_: self.redraw())
+        self.bind("<Destroy>", self._forget, add="+")
 
-    def _hover(self, on: bool) -> None:
-        self.hovered = on
-        self.redraw()
+    def _forget(self, event) -> None:
+        if event.widget is self:
+            try:
+                self.variable.trace_remove("write", self.trace)
+            except tk.TclError:
+                pass
 
-    def set_detail(self, detail: str) -> None:
-        if detail != self.detail:
-            self.detail = detail
+    def _at(self, x: int) -> Optional[int]:
+        index = (x - self.margin - self.look.px(3)) // self.segment
+        return index if 0 <= index < len(self.choices) else None
+
+    def _motion(self, event) -> None:
+        self._hover(self._at(event.x))
+
+    def _hover(self, index: Optional[int]) -> None:
+        if index != self.hovered:
+            self.hovered = index
             self.redraw()
 
-    def toggle(self) -> None:
-        self.variable.set(not self.variable.get())
-        self.command()
-        self.redraw()
+    def _click(self, event) -> None:
+        index = self._at(event.x)
+        if index is not None:
+            self.variable.set(self.choices[index][1])
+
+    def index(self) -> int:
+        return next((i for i, (_, value) in enumerate(self.choices) if value == self.variable.get()), 0)
+
+    def step(self, delta: int) -> None:
+        index = max(0, min(len(self.choices) - 1, self.index() + delta))
+        self.variable.set(self.choices[index][1])
 
     def redraw(self) -> None:
-        look = self.look
-        w, h = self.winfo_width(), self.winfo_height()
-        if w <= 1:
-            return
+        look, m = self.look, self.margin
+        w, h = int(self.cget("width")), int(self.cget("height"))
         self.delete("all")
-        plate = self.behind
-        focused = self.focus_get() is self
-        if self.hovered or focused:
-            plate = card_fill(self.behind, True)
-            round_rect(self, look, 0, 0, w, h, look.px(8), plate, self.behind,
-                       ring(self.behind) if focused else None)
-        size = look.px(16)
-        name = "chevron-down" if self.variable.get() else "chevron-right"
-        self.create_image(look.px(6), h // 2, anchor="w", image=look.icon(name, size, TEXT2, plate))
-        self.create_text(look.px(28), h // 2, text=self.title, anchor="w", font=look.font("strong"),
-                         fill=hexa(TEXT))
-        title_w = look.font("strong").measure(self.title)
-        if self.detail:
-            room = w - look.px(28) - title_w - look.px(36)
-            self.create_text(w - look.px(12), h // 2, anchor="e", font=look.font("detail"),
-                             fill=hexa(TEXT2), text=fit_text(look.font("detail"), self.detail, room))
+        well = well_fill(self.behind)
+        round_rect(self, look, m, m, w - m, h - m, look.px(8), well, self.behind,
+                   well_border(self.behind, self.hovered is not None, self.focus_get() is self))
+        inset = look.px(3)
+        chosen = self.index()
+        plate = mix(well, TEXT, 0.16)
+        for i, (label, _) in enumerate(self.choices):
+            x0 = m + inset + i * self.segment
+            if i == chosen:
+                round_rect(self, look, x0, m + inset, x0 + self.segment, h - m - inset,
+                           look.px(5), plate, well)
+            elif i == self.hovered:
+                round_rect(self, look, x0, m + inset, x0 + self.segment, h - m - inset,
+                           look.px(5), mix(well, TEXT, 0.06), well)
+            self.create_text(x0 + self.segment // 2, h // 2, text=label,
+                             font=look.font("strong" if i == chosen else "body"),
+                             fill=hexa(TEXT if i == chosen else TEXT2))
+
+
+class ScrollPage(tk.Frame):
+    """A page that scrolls when the window is too short for it. Put widgets in `.inner`, which
+    is `margin` points in from both sides; the bar sits in the right margin and shows only
+    while there is more than fits. The wheel scrolls it while the pointer is over it."""
+
+    def __init__(self, master: tk.Misc, look: Look, behind: RGB, margin: int) -> None:
+        super().__init__(master, bg=hexa(behind))
+        self.look, self.margin = look, look.px(margin)
+        self.canvas = plain_canvas(self, behind, yscrollincrement=look.px(20))
+        self.canvas.pack(fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=hexa(behind))
+        self.window = self.canvas.create_window(self.margin, 0, window=self.inner, anchor="nw")
+        self.bar = Scrollbar(self, look, behind, self.canvas)
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        self.bar.place(relx=1.0, x=-look.px(4), y=0, relheight=1.0, anchor="ne")
+        self.canvas.bind("<Configure>", self._fit)
+        self.inner.bind("<Configure>", self._fit)
+        self.bind("<Enter>", lambda _e: self._wheel(True))
+        self.bind("<Leave>", lambda _e: self._wheel(False))
+
+    def _fit(self, _event=None) -> None:
+        width = max(1, self.canvas.winfo_width() - 2 * self.margin)
+        if int(self.canvas.itemcget(self.window, "width") or 0) != width:
+            self.canvas.itemconfigure(self.window, width=width)
+        height = max(self.inner.winfo_reqheight(), 1)
+        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), height))
+        if height <= self.canvas.winfo_height():
+            self.canvas.yview_moveto(0)
+
+    def _wheel(self, on: bool) -> None:
+        if on:
+            self.bind_all("<MouseWheel>", self._scroll)
+            self.bind_all("<Button-4>", lambda _e: self._lines(-3))
+            self.bind_all("<Button-5>", lambda _e: self._lines(3))
+        else:
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.unbind_all(sequence)
+
+    def _scroll(self, event) -> None:
+        self._lines(-3 * event.delta // 120 if abs(event.delta) >= 120 else -event.delta)
+
+    def _lines(self, count: int) -> None:
+        if self.inner.winfo_reqheight() > self.canvas.winfo_height():
+            self.canvas.yview_scroll(count, "units")
+
+    def show(self, widget: tk.Widget) -> None:
+        """Scrolls just enough to show `widget`, a descendant of `.inner` that took the focus."""
+        try:
+            top = widget.winfo_rooty() - self.inner.winfo_rooty()
+        except tk.TclError:
+            return
+        bottom = top + widget.winfo_height()
+        height = max(self.inner.winfo_reqheight(), 1)
+        view_top = self.canvas.canvasy(0)
+        view_bottom = view_top + self.canvas.winfo_height()
+        pad = self.look.px(12)
+        if top - pad < view_top:
+            self.canvas.yview_moveto(max(0, top - pad) / height)
+        elif bottom + pad > view_bottom:
+            self.canvas.yview_moveto((bottom + pad - self.canvas.winfo_height()) / height)
 
 
 class Link(tk.Label):

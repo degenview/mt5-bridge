@@ -23,6 +23,8 @@ from degenview_mt5_look import CARD, GREEN, ORANGE, RED, TEXT, TEXT2, TEXT3, WIN
 
 TITLE = "DegenView MT5 Bridge"
 WIDTH = 640          # points
+MARGIN = 22          # points, round the page
+PAGES = [("Activity", "activity"), ("Settings", "settings")]
 LABEL_COLUMN = 140   # points
 MAX_LINES = 2000
 TONES = {"idle": TEXT3, "live": GREEN, "waiting": ORANGE, "failed": RED}
@@ -51,7 +53,7 @@ class Window:
         self.url = tk.StringVar(root, str(values["url"]))
         self.prefix = tk.StringVar(root, str(values["prefix"]))
         self.terminal = tk.StringVar(root, str(values["terminal"]))
-        self.advanced = tk.BooleanVar(root, False)
+        self.tab = tk.StringVar(root, "activity" if self.token.get().strip() else "settings")
         self.clocks = list(gui.CLOCKS)
         if not any(rule == self.clock.get() for *_, rule in self.clocks):
             try:  # a rule written into settings.json by hand: keep it, and show it
@@ -68,10 +70,10 @@ class Window:
         self.applied: Optional[core.Settings] = None
         self.restart_pending = False
         self.save_job: Optional[str] = None
-        self.grown = 0
         self.dpi = look.window_dpi(root)
         self.look = look.Look(root, self.dpi / 96)
-        self.page: Optional[tk.Frame] = None
+        self.top: Optional[tk.Frame] = None
+        self.pages: Dict[str, tk.Widget] = {}
 
         root.title(TITLE)
         root.configure(bg=hexa(WINDOW))
@@ -79,12 +81,13 @@ class Window:
         px = self.look.px
         root.update_idletasks()
         width = px(WIDTH)
-        height = min(self.page.winfo_reqheight() + px(38) + px(60), px(780),
+        settings = self.pages["settings"].inner.winfo_reqheight()  # type: ignore[attr-defined]
+        height = min(max(self.top.winfo_reqheight() + px(16) + settings, px(600)), px(760),
                      root.winfo_screenheight() - px(96))
         x = max(0, (root.winfo_screenwidth() - width) // 2)
         y = max(0, (root.winfo_screenheight() - height) // 3)
         root.geometry(f"{width}x{height}+{x}+{y}")
-        root.minsize(px(540), px(540))
+        root.minsize(px(540), px(460))
         look.style_title_bar(root, WINDOW, TEXT, look.card_border(WINDOW))
         look.set_window_icon(root, look.resource("DegenView.ico"), self.dpi)
         root.deiconify()
@@ -95,6 +98,7 @@ class Window:
                          self.terminal):
             variable.trace_add("write", lambda *_: self.changed(save_soon=True))
         self.token.trace_add("write", lambda *_: self.changed(save_soon=False))
+        self.tab.trace_add("write", lambda *_: self.show_page())
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Configure>", self.on_configure)
         root.after(100, self.poll)
@@ -108,31 +112,31 @@ class Window:
 
     def build(self) -> None:
         L, px, root = self.look, self.look.px, self.root
-        page = tk.Frame(root, bg=hexa(WINDOW))
-        page.pack(fill="both", expand=True, padx=px(22), pady=(px(18), px(20)))
-        self.page = page
+        margin = px(MARGIN)
+        top = tk.Frame(root, bg=hexa(WINDOW))
+        top.pack(fill="x", padx=margin, pady=(px(18), 0))
+        self.top = top
 
-        # The header: the DegenView icon, what this is, its version.
-        header = tk.Frame(page, bg=hexa(WINDOW))
+        # The header: DegenView's icon, what this is, and the two pages.
+        header = tk.Frame(top, bg=hexa(WINDOW))
         header.pack(fill="x")
         side = px(40)
         tile = look.plain_canvas(header, WINDOW, width=side, height=side)
         tile.pack(side="left")
         look.round_rect(tile, L, 0, 0, side, side, px(10), (0, 0, 0), WINDOW,
                         look.card_border(WINDOW))
-        mark_h = int(side * 0.36)
-        tile.create_image(side // 2, side // 2, image=L.mark(mark_h, TEXT, (0, 0, 0)))
+        tile.create_image(side // 2, side // 2, image=L.mark(int(side * 0.36), TEXT, (0, 0, 0)))
         words = tk.Frame(header, bg=hexa(WINDOW))
         words.pack(side="left", fill="x", expand=True, padx=(px(12), 0))
         tk.Label(words, text="MT5 Bridge", font=L.font("title"), fg=hexa(TEXT), bg=hexa(WINDOW),
                  bd=0, padx=0, pady=0).pack(anchor="w")
         tk.Label(words, text="Sends MetaTrader 5 prices to DegenView", font=L.font("caption"),
                  fg=hexa(TEXT2), bg=hexa(WINDOW), bd=0, padx=0, pady=0).pack(anchor="w")
-        tk.Label(header, text=f"v{core.__version__}", font=L.font("small"), fg=hexa(TEXT3),
-                 bg=hexa(WINDOW)).pack(side="right", anchor="n")
+        tabs = look.Segmented(header, L, WINDOW, PAGES, self.tab)
+        tabs.pack(side="right", padx=(0, -0))
 
-        # The status card.
-        card = look.Card(page, L, WINDOW, pad=(16, 14))
+        # The status card: what the bridge is doing, and Start or Stop.
+        card = look.Card(top, L, WINDOW, pad=(16, 14))
         card.pack(fill="x", pady=(px(18), 0))
         inner = card.inner
         inner.columnconfigure(1, weight=1)
@@ -161,70 +165,91 @@ class Window:
         self.progress.bind("<Configure>", lambda _e: self.render_progress())
         self.fraction: Optional[float] = None
 
-        # What the user should act on.
-        self.notices = tk.Frame(page, bg=hexa(WINDOW))
+        # What the user should act on, whichever page is showing.
+        self.notices = tk.Frame(top, bg=hexa(WINDOW))
         self.notices.pack(fill="x")
         self.shown_notices: Dict[str, look.Card] = {}
 
-        # Settings.
-        self.section(page, "Settings")
-        settings = look.Card(page, L, WINDOW, pad=(16, 6))
-        settings.pack(fill="x")
-        self.token_field = look.Field(settings.inner, L, CARD, self.token, secret=True,
-                                      placeholder="Paste the push token")
-        self.row(settings.inner, "Push token", self.token_field,
-                 "In DegenView: Settings \u25b8 Data Sources \u25b8 add a push source.")
-        self.token_field.entry.bind("<FocusOut>", lambda _e: self.save_now(), add="+")
-        self.token_field.entry.bind("<Return>", lambda _e: self.start())
-        self.divider(settings.inner)
-        self.row(settings.inner, "Broker clock", look.Picker(settings.inner, L, CARD, self.clocks,
-                                                             self.clock))
-        self.divider(settings.inner)
-        self.row(settings.inner, "Symbols", look.Field(settings.inner, L, CARD, self.symbols,
-                                                       placeholder="All of Market Watch"),
-                 "Broker names, separated by commas: EURUSD, XAUUSD")
-
-        # Advanced settings, folded away.
-        self.advanced_row = look.Disclosure(page, L, WINDOW, "Advanced", self.advanced,
-                                            self.toggle_advanced)
-        self.advanced_row.pack(fill="x", pady=(px(10), 0))
-        self.advanced_card = look.Card(page, L, WINDOW, pad=(16, 6))
-        body = self.advanced_card.inner
-        self.row(body, "History bars", look.Picker(body, L, CARD, gui.HISTORY, self.history),
-                 "For each symbol. MetaTrader's Max bars in chart also limits it.")
-        self.divider(body)
-        self.row(body, "DegenView address", look.Field(body, L, CARD, self.url,
-                                                       placeholder=core.DEFAULT_URL))
-        self.divider(body)
-        self.prefix_hint = self.row(body, "Name prefix", look.Field(body, L, CARD, self.prefix,
-                                                                    placeholder="None"), " ")
-        self.divider(body)
-        program = look.Field(body, L, CARD, self.terminal, placeholder="Found on its own",
-                             action=("Browse\u2026", self.browse))
-        self.row(body, "MetaTrader", program,
-                 "Only with several MetaTrader 5 installed: the terminal64.exe to use.")
-        if self.advanced.get():
-            self.advanced_card.pack(fill="x", pady=(px(4), 0))
-
-        # The activity log.
-        heading = self.section(page, "Activity")
-        look.Link(heading, L, WINDOW, "Open log file", self.open_log).pack(side="right")
-        panel = tk.Frame(page, bg=hexa(WINDOW))
-        panel.pack(fill="both", expand=True)
-        self.log_panel = LogPanel(panel, L)
+        # The activity page: the log.
+        activity = tk.Frame(root, bg=hexa(WINDOW))
+        self.log_panel = LogPanel(activity, L)
         self.log_panel.pack(fill="both", expand=True)
+        footer = tk.Frame(activity, bg=hexa(WINDOW))
+        footer.pack(fill="x", pady=(px(8), 0))
+        look.Link(footer, L, WINDOW, "Open log file", self.open_log).pack(side="right")
         for stamp, text, tag in self.lines:
             self.log_panel.add(stamp, text, tag)
 
+        # The settings page.
+        page = look.ScrollPage(root, L, WINDOW, MARGIN)
+        body = page.inner
+        self.section(body, "Connection", first=True)
+        connection = look.Card(body, L, WINDOW, pad=(16, 6))
+        connection.pack(fill="x")
+        self.token_field = look.Field(connection.inner, L, CARD, self.token, secret=True,
+                                      placeholder="Paste the push token")
+        self.row(connection.inner, "Push token", self.token_field,
+                 "In DegenView: Settings \u25b8 Data Sources \u25b8 add a push source.")
+        self.token_field.entry.bind("<FocusOut>", lambda _e: self.save_now(), add="+")
+        self.token_field.entry.bind("<Return>", lambda _e: self.start())
+        self.divider(connection.inner)
+        self.row(connection.inner, "Broker clock",
+                 look.Picker(connection.inner, L, CARD, self.clocks, self.clock))
+        self.divider(connection.inner)
+        self.row(connection.inner, "Symbols",
+                 look.Field(connection.inner, L, CARD, self.symbols,
+                            placeholder="All of Market Watch"),
+                 "Broker names, separated by commas: EURUSD, XAUUSD")
+
+        self.section(body, "Advanced")
+        advanced = look.Card(body, L, WINDOW, pad=(16, 6))
+        advanced.pack(fill="x")
+        more = advanced.inner
+        self.row(more, "History bars", look.Picker(more, L, CARD, gui.HISTORY, self.history),
+                 "For each symbol. MetaTrader's Max bars in chart also limits it.")
+        self.divider(more)
+        self.row(more, "DegenView address", look.Field(more, L, CARD, self.url,
+                                                       placeholder=core.DEFAULT_URL))
+        self.divider(more)
+        self.prefix_hint = self.row(more, "Name prefix",
+                                    look.Field(more, L, CARD, self.prefix, placeholder="None"), " ")
+        self.divider(more)
+        self.row(more, "MetaTrader", look.Field(more, L, CARD, self.terminal,
+                                                placeholder="Found on its own",
+                                                action=("Browse\u2026", self.browse)),
+                 "Only with several MetaTrader 5 installed: the terminal64.exe to use.")
+        tk.Label(body, text=f"Version {core.__version__}", font=L.font("small"), fg=hexa(TEXT3),
+                 bg=hexa(WINDOW), bd=0, padx=px(2)).pack(anchor="w", pady=(px(14), px(20)))
+        # Tabbing into a field below the fold scrolls to it.
+        root.bind_class("Entry", "<FocusIn>", lambda e: self.reveal(e.widget), add="+")
+        root.bind_class("Canvas", "<FocusIn>", lambda e: self.reveal(e.widget), add="+")
+
+        self.pages = {"activity": activity, "settings": page}
+        self.show_page()
         self.render()
 
-    def section(self, master: tk.Misc, title: str) -> tk.Frame:
+    def reveal(self, widget: tk.Misc) -> None:
+        page = self.pages.get("settings")
+        if page is not None and str(widget).startswith(str(page.inner)):
+            page.show(widget)
+
+    def show_page(self) -> None:
         px = self.look.px
-        frame = tk.Frame(master, bg=hexa(WINDOW))
-        frame.pack(fill="x", pady=(px(20), px(8)))
-        tk.Label(frame, text=title, font=self.look.font("strong"), fg=hexa(TEXT),
-                 bg=hexa(WINDOW), bd=0, padx=px(2), pady=0).pack(side="left")
-        return frame
+        chosen = self.tab.get()
+        for name, page in self.pages.items():
+            if name != chosen:
+                page.pack_forget()
+        page = self.pages[chosen]
+        if chosen == "activity":
+            page.pack(fill="both", expand=True, padx=px(MARGIN), pady=(px(16), px(16)))
+        else:
+            page.pack(fill="both", expand=True, pady=(px(16), 0))
+
+    def section(self, master: tk.Misc, title: str, first: bool = False) -> None:
+        px = self.look.px
+        tk.Label(master, text=title, font=self.look.font("strong"), fg=hexa(TEXT),
+                 bg=hexa(WINDOW), bd=0, padx=px(2), pady=0).pack(
+            anchor="w", pady=(0 if first else px(20), px(8)))
 
     def row(self, master: tk.Misc, label: str, control: tk.Widget,
             hint: Optional[str] = None) -> Optional[tk.Label]:
@@ -294,7 +319,7 @@ class Window:
             self.progress.grid()
             self.render_progress()
         self.render_notices()
-        self.render_advanced_detail()
+        self.render_prefix_hint()
 
     def render_progress(self) -> None:
         c, L = self.progress, self.look
@@ -314,7 +339,6 @@ class Window:
         for key in list(self.shown_notices):
             if key not in wanted:
                 self.shown_notices.pop(key).destroy()
-        added = False
         for key, (title, body) in wanted.items():
             if key in self.shown_notices:
                 continue
@@ -330,39 +354,14 @@ class Window:
             look.WrapLabel(inner, text=body, font=L.font("caption"), fg=hexa(TEXT2), bg=hexa(CARD),
                            bd=0, padx=0, pady=0).grid(row=1, column=1, sticky="ew", pady=(px(3), 0))
             self.shown_notices[key] = card
-            added = True
-        if added:
-            self.root.after_idle(self.fit_height)
 
-    def render_advanced_detail(self) -> None:
-        history = next(label for label, _, bars in gui.HISTORY if bars == self.history.get())
-        parts = ["All history" if not self.history.get() else history]
-        prefix = self.prefix.get().strip()
-        parts.append(f"prefix {prefix}" if prefix else "no prefix")
-        if self.url.get().strip() not in ("", core.DEFAULT_URL):
-            parts.append(self.url.get().strip())
-        if self.terminal.get().strip():
-            parts.append(os.path.basename(self.terminal.get().strip().strip('"')) or "terminal")
-        self.advanced_row.set_detail(" \u00b7 ".join(parts))
-        if self.prefix_hint is not None:
-            try:
-                code = core.dv_code("EURUSD", prefix)
-                self.prefix_hint.configure(text=f"Put before each name: EURUSD is charted as "
-                                                f"CUSTOM:{code}.", fg=hexa(TEXT2))
-            except ValueError:
-                self.prefix_hint.configure(text="Letters, digits and _ only.", fg=hexa(RED))
-
-    def fit_height(self) -> None:
-        """Grows the window when what it holds no longer fits, as far as the screen allows."""
-        root = self.root
-        root.update_idletasks()
-        need = self.page.winfo_reqheight() + self.look.px(38)
-        have = root.winfo_height()
-        if need > have:
-            room = root.winfo_screenheight() - self.look.px(80) - root.winfo_rooty()
-            grow = min(need - have, max(0, room - have))
-            if grow > 0:
-                root.geometry(f"{root.winfo_width()}x{have + grow}")
+    def render_prefix_hint(self) -> None:
+        try:
+            code = core.dv_code("EURUSD", self.prefix.get().strip())
+            self.prefix_hint.configure(text=f"Put before each name: EURUSD is charted as "
+                                            f"CUSTOM:{code}.", fg=hexa(TEXT2))
+        except ValueError:
+            self.prefix_hint.configure(text="Letters, digits and _ only.", fg=hexa(RED))
 
     # -- log ------------------------------------------------------------------------------------
 
@@ -422,20 +421,6 @@ class Window:
         if chosen:
             self.terminal.set(os.path.normpath(chosen))
 
-    def toggle_advanced(self) -> None:
-        px = self.look.px
-        if self.advanced.get():
-            self.advanced_card.pack(fill="x", pady=(px(4), 0), after=self.advanced_row)
-            self.root.update_idletasks()
-            before = self.root.winfo_height()
-            self.fit_height()
-            self.grown = self.root.winfo_height() - before
-        else:
-            self.advanced_card.pack_forget()
-            if self.grown:
-                self.root.geometry(f"{self.root.winfo_width()}x{self.root.winfo_height() - self.grown}")
-                self.grown = 0
-
     # -- running --------------------------------------------------------------------------------
 
     def toggle(self) -> None:
@@ -452,6 +437,7 @@ class Window:
         self.worker = gui.Worker(self.applied)
         self.restart_pending = False
         self.status.started()
+        self.tab.set("activity")
         self.render()
         self.worker.begin()
 
@@ -520,9 +506,10 @@ class Window:
         width, height = self.root.winfo_width(), self.root.winfo_height()
         self.look.rescale(dpi / 96)
         focus_token = self.root.focus_get() is getattr(self.token_field, "entry", None)
-        self.page.destroy()
+        for widget in [self.top, *self.pages.values()]:
+            widget.destroy()
         self.build()
-        self.root.minsize(self.look.px(540), self.look.px(540))
+        self.root.minsize(self.look.px(540), self.look.px(460))
         self.root.geometry(f"{round(width * ratio)}x{round(height * ratio)}")
         look.set_window_icon(self.root, look.resource("DegenView.ico"), dpi)
         if focus_token:
