@@ -192,6 +192,7 @@ class SymbolPicker(tk.Toplevel):
                                                             self.list.winfo_height())))
         if self.message_text.winfo_manager() or self.busy.winfo_manager():
             self.list.delete("message")
+            self.message_text.configure(wraplength=max(1, width - self.L.px(60)))
             top = (self.height_total + self.L.px(24)) if self.rows else self.list.winfo_height() // 3
             self.list.create_window(width // 2, top, window=self.message, anchor="n",
                                     width=max(1, width - self.L.px(40)), tags="message")
