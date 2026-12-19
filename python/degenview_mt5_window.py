@@ -343,7 +343,6 @@ class Window:
             if key in self.shown_notices:
                 continue
             card = look.Card(self.notices, L, WINDOW, pad=(16, 12))
-            card.pack(fill="x", pady=(px(10), 0))
             inner = card.inner
             inner.columnconfigure(1, weight=1)
             dot = look.plain_canvas(inner, CARD, width=px(18), height=px(20))
@@ -353,6 +352,7 @@ class Window:
                            bd=0, padx=0, pady=0).grid(row=0, column=1, sticky="ew")
             look.WrapLabel(inner, text=body, font=L.font("caption"), fg=hexa(TEXT2), bg=hexa(CARD),
                            bd=0, padx=0, pady=0).grid(row=1, column=1, sticky="ew", pady=(px(3), 0))
+            card.pack(fill="x", pady=(px(10), 0))   # once filled, so it never shows empty
             self.shown_notices[key] = card
 
     def render_prefix_hint(self) -> None:
