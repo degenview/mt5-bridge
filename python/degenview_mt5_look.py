@@ -129,6 +129,20 @@ def window_dpi(widget: tk.Misc) -> float:
     return float(widget.winfo_fpixels("1i"))
 
 
+def work_area(widget: tk.Misc) -> Tuple[int, int, int, int]:
+    """The screen less the taskbar, in pixels: left, top, right, bottom."""
+    if WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0):
+                return rect.left, rect.top, rect.right, rect.bottom   # SPI_GETWORKAREA
+        except Exception:
+            pass
+    return 0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight()
+
+
 def _dwm(hwnd: int, attribute: int, value: int) -> bool:
     import ctypes
     from ctypes import wintypes

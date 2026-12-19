@@ -31,18 +31,21 @@ The easiest way. No Python, no files to copy into MetaTrader, no URL to allow in
 1. In DegenView, open Settings ▸ Data Sources, add a push source and copy its token.
 2. Start MetaTrader 5 and log in to your account (a demo account works).
 3. Run `DegenViewMT5Bridge.exe` (from the latest release, or from the
-   *Build Windows app* workflow), paste the token and press Start.
+   *Build Windows app* workflow), paste the token on its Settings page and press Start.
 
-It reads the clock from a live price when the market is open ("Detect automatically"). Settings and a
-log (`bridge.log`) are kept in `%APPDATA%\DegenViewMT5Bridge`; with a token saved, it starts sending
-when you open it. Windows may warn that the app is from an unknown publisher: it is not code-signed.
+The window shows what the bridge is doing (connecting, sending history, live, waiting for DegenView,
+or why it stopped) and what you need to do, such as raising MetaTrader's Max bars in chart; its
+Activity page keeps the log. It reads the clock from a live price when the market is open ("Detect
+automatically"). Settings save as you type and a log (`bridge.log`) is written, both in
+`%APPDATA%\DegenViewMT5Bridge`; with a token saved, it starts sending when you open it. Windows may
+warn that the app is from an unknown publisher: it is not code-signed.
 
 Status: built in CI from hash-pinned dependencies; CI proves it can load the `MetaTrader5` package.
 Run in a Windows VM against a logged-in MetaQuotes demo account it detected the clock, registered 13
 symbols, sent 50,000 M1 bars each, and kept the forming bar current; the last bar matched UTC now.
 Not yet tried: a real broker account, and the app against DegenView itself (only against its push-API
-code). Leave the *terminal64.exe* field empty unless you run several terminals: naming the path of a
-terminal that is already running made MetaTrader's API time out in that test.
+code). Leave the *MetaTrader* field (Settings ▸ Advanced) empty unless you run several terminals:
+naming the path of a terminal that is already running made MetaTrader's API time out in that test.
 
 Releases: pushing a `v*` tag builds the exe and drafts a GitHub release with its SHA-256.
 

@@ -82,10 +82,12 @@ class Window:
         root.update_idletasks()
         width = px(WIDTH)
         settings = self.pages["settings"].inner.winfo_reqheight()  # type: ignore[attr-defined]
+        left, top, right, bottom = look.work_area(root)
+        title_bar = px(40)   # the platform's, above the height given to Tk
         height = min(max(self.top.winfo_reqheight() + px(16) + settings, px(600)), px(760),
-                     root.winfo_screenheight() - px(96))
-        x = max(0, (root.winfo_screenwidth() - width) // 2)
-        y = max(0, (root.winfo_screenheight() - height) // 3)
+                     bottom - top - title_bar - px(16))
+        x = left + max(0, (right - left - width) // 2)
+        y = top + max(0, (bottom - top - height - title_bar) // 2)
         root.geometry(f"{width}x{height}+{x}+{y}")
         root.minsize(px(540), px(460))
         look.style_title_bar(root, WINDOW, TEXT, look.card_border(WINDOW))
