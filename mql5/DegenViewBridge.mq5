@@ -30,7 +30,7 @@ input double          InpStandardHours = 2.0;   // Server clock: hours ahead of 
 input ENUM_DAYLIGHT   InpDaylight      = DAYLIGHT_US; // Server clock: which daylight saving it follows
 input string          InpSymbols       = "";    // Symbols, comma separated (empty: Market Watch)
 input ENUM_TIMEFRAMES InpTimeframe     = PERIOD_M1; // Candle length to send
-input int             InpHistoryBars   = 50000; // Bars of history sent the first time
+input int             InpHistoryBars   = 50000; // Bars of history DegenView is given
 input ENUM_VOLUME_KIND InpVolume       = BRIDGE_VOLUME_TICK; // Volume to send
 input string          InpPrefix        = "";    // Put in front of every code, e.g. MT5_
 input string          InpMap           = "";    // Own names: XAUUSD.r=GOLD,US30.cash=DOW
@@ -411,7 +411,9 @@ string Definition(const Series &series)
   }
 
 // Registers the series and loads what DegenView is missing into g_pending, to be sent a few
-// batches at a time. WAITING: the terminal has not loaded this symbol's history yet.
+// batches at a time: the whole history the first time, afterwards what is new, and what is older
+// than the oldest bar held when more history was asked for since. WAITING: the terminal has not
+// loaded this symbol's history yet.
 Outcome Sync(const int index)
   {
    Series series = g_series[index];
@@ -440,12 +442,28 @@ Outcome Sync(const int index)
 
    ArraySetAsSeries(g_pending, false);   // oldest first
    long count = JsonInt(answer, "count", 0);
+   long first_ms = JsonInt(answer, "first", -1);
    long last_ms = JsonInt(answer, "last", -1);
    int got;
+   int older = 0;
    if(count > 0 && last_ms >= 0)
      {
       datetime from = ToServer((datetime)(last_ms / 1000)) - (datetime)(OVERLAP_BARS * (g_step_ms / 1000));
-      got = CopyRates(series.broker, InpTimeframe, from, TimeTradeServer() + 2 * 86400, g_pending);
+      MqlRates recent[];
+      ArraySetAsSeries(recent, false);
+      got = CopyRates(series.broker, InpTimeframe, from, TimeTradeServer() + 2 * 86400, recent);
+      if(got <= 0)
+         return WAITING;
+      // A series with as many bars as were asked for needs none of the older ones.
+      if(count < InpHistoryBars && first_ms >= 0)
+        {
+         int all = CopyRates(series.broker, InpTimeframe, 0, InpHistoryBars, g_pending);
+         while(older < all && g_pending[older].time < from && (long)ToUtc(g_pending[older].time) * 1000 < first_ms)
+            older++;
+        }
+      ArrayResize(g_pending, older);
+      ArrayCopy(g_pending, recent, older);
+      got += older;
      }
    else
       got = CopyRates(series.broker, InpTimeframe, 0, InpHistoryBars, g_pending);
@@ -453,7 +471,8 @@ Outcome Sync(const int index)
       return WAITING;   // the terminal downloads history for a symbol it has not opened
    g_pending_at = 0;
    g_pending_for = index;
-   PrintFormat("DegenViewBridge: %s -> CUSTOM:%s, sending %d bars", series.broker, series.code, got);
+   PrintFormat("DegenViewBridge: %s -> CUSTOM:%s, sending %d bars (%d older than DegenView had)",
+               series.broker, series.code, got, older);
    return SENT;
   }
 

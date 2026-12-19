@@ -474,15 +474,27 @@ class Bridge:
 
     def sync(self, series: Series) -> None:
         """Registers the series and brings DegenView level with the terminal: the whole history
-        the first time, afterwards what is missing (a few bars back, to finish a half-finished one)."""
+        the first time, afterwards what is missing (a few bars back, to finish a half-finished one,
+        and what is older than the oldest bar held, when more history was asked for since)."""
         self.client.call("PUT", f"/v1/symbols/{series.code}", self._definition(series))
         held = self.client.call("GET", f"/v1/symbols/{series.code}/availability")
-        last_ms = held.get("last")
+        first_ms, last_ms = held.get("first"), held.get("last")
         if held.get("count") and last_ms is not None:
             step = _timeframe_seconds(self.timeframe)
             from_server = self.rule.to_server(last_ms // 1000) - OVERLAP_BARS * step
-            bars = self.terminal.since(series.broker_name, self.timeframe, from_server)
-            what = f"{len(bars)} bars since {_stamp(last_ms // 1000)}"
+            older: List[Bar] = []
+            # A series with as many bars as were asked for needs none of the older ones.
+            if held["count"] < self.history_bars:
+                older = [
+                    bar for bar in self.terminal.newest(series.broker_name, self.timeframe,
+                                                        self.history_bars)
+                    if bar.time < from_server and self.rule.to_utc(bar.time) * 1000 < first_ms
+                ]
+            recent = self.terminal.since(series.broker_name, self.timeframe, from_server)
+            bars = older + recent
+            what = f"{len(recent)} bars since {_stamp(last_ms // 1000)}"
+            if older:
+                what += f", {len(older)} older than what DegenView had"
         else:
             bars = self.terminal.newest(series.broker_name, self.timeframe, self.history_bars)
             what = f"{len(bars)} bars of history"
@@ -587,7 +599,7 @@ def parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--timeframe", default="M1", choices=sorted(TIMEFRAMES, key=list(TIMEFRAMES).index),
                         help="candle length to send (default M1; DegenView builds longer ones)")
     parser.add_argument("--history-bars", type=int, default=50_000,
-                        help="bars of history sent the first time (default 50000)")
+                        help="bars of history DegenView is given (default 50000)")
     parser.add_argument("--volume", choices=("tick", "real"), default="tick",
                         help="which volume to send (default tick: forex has no real volume)")
     parser.add_argument("--prefix", default="", help="put in front of every code, e.g. MT5_")

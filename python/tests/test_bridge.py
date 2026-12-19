@@ -254,6 +254,21 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(sum(len(body["observations"]) for body in sent), 34)
         self.assertEqual(len(self.server.posted("EURUSD")), 130)
 
+    def test_more_history_asked_later_sends_the_older_bars_once(self):
+        first = utc(2026, 1, 15, 10)
+        terminal = FakeTerminal({"EURUSD": minute_bars(first, 500)})
+        self.make(terminal, history_bars=100).step()
+        self.assertEqual(len(self.server.posted("EURUSD")), 100)
+        terminal.bars["EURUSD"] += minute_bars(first + 60 * 500, 2)
+        self.server.requests.clear()
+        self.make(terminal, history_bars=1000).step()
+        held = self.server.posted("EURUSD")
+        self.assertEqual((len(held), min(held)), (502, first * 1000))
+        sent = sum(len(body["observations"]) for method, _, body in self.server.requests
+                   if method == "POST")
+        # The 400 older ones, the two new ones and the few held bars sent again.
+        self.assertLess(sent, 410)
+
     def test_the_forming_bar_is_corrected_and_a_new_one_added(self):
         start = utc(2026, 1, 15)
         terminal = FakeTerminal({"EURUSD": minute_bars(start, 10)})

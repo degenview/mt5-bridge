@@ -101,10 +101,11 @@ what is missing and stops; `--token-file` reads the token from a file; `--help` 
   `EURUSD.r` is `EURUSD_R`, `#AAPL` is `AAPL`. A code is identity (saved charts and alerts keep it), so
   give your own where you want to (`--map XAUUSD.r=GOLD`, or `InpMap`), and `--prefix MT5_` keeps the
   terminal's symbols apart from other `CUSTOM:` ones.
-- **History.** The first time, the newest 50,000 bars (`--history-bars`), as far as the terminal has
-  them: its **Max bars in chart** setting (Tools ▸ Options ▸ Charts) is the limit, 100,000 by default
-  (about 70 days of M1 on forex). Afterwards only what is missing, a few bars back. Raise the limit and
-  restart to send more.
+- **History.** The newest 50,000 bars (`--history-bars`, `InpHistoryBars`), as far as the terminal
+  has them: its **Max bars in chart** setting (Tools ▸ Options ▸ Charts) is the limit, 100,000 by
+  default (about 70 days of M1 on forex). Afterwards only what is new. For more, raise the number
+  (and Max bars, if it is lower) and restart: the older bars are sent too. The window always asks for
+  50,000; use the command line or the Expert Advisor for more.
 - **Volume.** Tick volume (the number of price changes), which is all forex has. Stocks and futures
   can send real volume (`--volume real`, `InpVolume`).
 - **Calendar.** Symbols under `Forex` in the terminal's tree use DegenView's forex week; the rest are
