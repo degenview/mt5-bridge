@@ -5,7 +5,7 @@
 //+------------------------------------------------------------------+
 #property copyright "DegenView"
 #property link      "https://github.com/degenview/mt5-bridge"
-#property version   "1.00"
+#property version   "1.10"
 #property description "Sends candles to a DegenView push source on this computer, where they are"
 #property description "charted as CUSTOM:<NAME> symbols. Uses no trading functions."
 #property description "Allow the URL under Tools > Options > Expert Advisors > Allow WebRequest."

@@ -28,7 +28,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 DEFAULT_URL = "http://127.0.0.1:8766"
 # The API takes 10,000 observations a request; this keeps a request well under its 4 MiB.
