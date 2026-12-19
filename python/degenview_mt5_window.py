@@ -169,8 +169,8 @@ class Window:
         self.fraction: Optional[float] = None
 
         # What the user should act on, whichever page is showing.
+        # Packed only while it holds a notice: an emptied frame would keep its last height.
         self.notices = tk.Frame(top, bg=hexa(WINDOW))
-        self.notices.pack(fill="x")
         self.shown_notices: Dict[str, look.Card] = {}
 
         # The activity page: the log.
@@ -359,6 +359,11 @@ class Window:
                            bd=0, padx=0, pady=0).grid(row=1, column=1, sticky="ew", pady=(px(3), 0))
             card.pack(fill="x", pady=(px(10), 0))   # once filled, so it never shows empty
             self.shown_notices[key] = card
+        if self.shown_notices and not self.notices.winfo_manager():
+            self.notices.pack(fill="x")
+        elif not self.shown_notices and self.notices.winfo_manager():
+            self.notices.pack_forget()
+
 
     def render_prefix_hint(self) -> None:
         try:
