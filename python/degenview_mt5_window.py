@@ -221,14 +221,16 @@ class Window:
         tk.Label(body, text=f"Version {core.__version__}", font=L.font("small"), fg=hexa(TEXT3),
                  bg=hexa(WINDOW), bd=0, padx=px(2)).pack(anchor="w", pady=(px(14), px(20)))
         # Tabbing into a field below the fold scrolls to it.
-        root.bind_class("Entry", "<FocusIn>", lambda e: self.reveal(e.widget), add="+")
-        root.bind_class("Canvas", "<FocusIn>", lambda e: self.reveal(e.widget), add="+")
+        # (on "all": a class binding with Focus in it would make every canvas take the focus)
+        root.bind_all("<FocusIn>", lambda e: self.reveal(e.widget), add="+")
 
         self.pages = {"activity": activity, "settings": page}
         self.show_page()
         self.render()
 
-    def reveal(self, widget: tk.Misc) -> None:
+    def reveal(self, widget) -> None:
+        if not isinstance(widget, tk.Misc):
+            return
         page = self.pages.get("settings")
         if page is not None and str(widget).startswith(str(page.inner)):
             page.show(widget)

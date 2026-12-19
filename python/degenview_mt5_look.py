@@ -62,7 +62,7 @@ def well_fill(behind: RGB) -> RGB:
 
 def well_border(behind: RGB, hovered: bool = False, focused: bool = False) -> RGB:
     if focused:
-        return mix(behind, TEXT2, 0.7)
+        return mix(behind, TEXT, 0.55)
     return mix(behind, TEXT, 0.22 if hovered else 0.15)
 
 
@@ -496,6 +496,7 @@ def fit_text(font: tkfont.Font, text: str, width: int) -> str:
 
 
 def plain_canvas(master: tk.Misc, behind: RGB, **options) -> tk.Canvas:
+    options.setdefault("takefocus", 0)
     return tk.Canvas(master, bg=hexa(behind), highlightthickness=0, bd=0, **options)
 
 
@@ -561,7 +562,7 @@ class Field(tk.Canvas):
                  action: Optional[Tuple[str, Callable[[], None]]] = None) -> None:
         self.look, self.behind = look, behind
         self.height_px = look.px(36)
-        super().__init__(master, bg=hexa(behind), highlightthickness=0, bd=0,
+        super().__init__(master, bg=hexa(behind), highlightthickness=0, bd=0, takefocus=0,
                          height=self.height_px, width=width or look.px(120))
         self.well = well_fill(behind)
         self.variable, self.secret = variable, secret
@@ -743,6 +744,7 @@ class Menu(tk.Toplevel):
                  done: Callable[[Optional[int]], None]) -> None:
         super().__init__(picker)
         self.withdraw()
+        self.title("Choices")
         self.overrideredirect(True)
         self.look, self.choices, self.done = look, list(choices), done
         self.current = self.hot = current
@@ -1107,7 +1109,7 @@ class Scrollbar(tk.Canvas):
 
     def __init__(self, master: tk.Misc, look: Look, behind: RGB, target: tk.Text) -> None:
         self.look, self.behind, self.target = look, behind, target
-        super().__init__(master, bg=hexa(behind), highlightthickness=0, bd=0, width=look.px(10))
+        super().__init__(master, bg=hexa(behind), highlightthickness=0, bd=0, takefocus=0, width=look.px(10))
         self.first, self.last = 0.0, 1.0
         self.hovered = False
         self.grab: Optional[Tuple[int, float]] = None
@@ -1167,7 +1169,7 @@ class Busy(tk.Canvas):
                  colour: RGB = TEXT2) -> None:
         self.look, self.behind, self.colour = look, behind, colour
         self.size = look.px(size)
-        super().__init__(master, bg=hexa(behind), highlightthickness=0, bd=0, width=self.size,
+        super().__init__(master, bg=hexa(behind), highlightthickness=0, bd=0, takefocus=0, width=self.size,
                          height=self.size)
         self.running = False
 
