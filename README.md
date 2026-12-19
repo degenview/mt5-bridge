@@ -4,6 +4,12 @@ Sends the candles of a MetaTrader 5 terminal to [DegenView](https://github.com/d
 where they are charted like any market: as `CUSTOM:EURUSD`, `CUSTOM:XAUUSD` and so on, on charts, in
 watchlists, in Pine scripts, alerts and replay.
 
+**[Download for Windows](https://github.com/degenview/mt5-bridge/releases/latest)** ·
+[User guide](https://docs.degenview.app/markets/metatrader) ·
+[DegenView](https://degenview.app)
+
+![The bridge's window while it is sending: Live, three symbols, with Stop](docs/images/live.png)
+
 MetaTrader 5 has no public market-data API, so the data has to leave the terminal itself. Three ways
 do it, all using DegenView's push API (Settings ▸ Data Sources ▸ Add a push source):
 
@@ -17,21 +23,17 @@ do it, all using DegenView's push API (Settings ▸ Data Sources ▸ Add a push 
 Both do the same: register each symbol in DegenView, send the history the first time, then keep the
 forming bar current. Send M1 and DegenView builds every longer timeframe from it.
 
-> **Status.** The Python script is tested against a stand-in for the push API
-> (`python -m unittest discover -s python/tests`). The Expert Advisor compiles without warnings and
-> was run in MetaTrader 5 (Windows) against DegenView's own push-API code: it registered two symbols,
-> sent 50,000 M1 bars each, and after a terminal restart sent only the overlap. Not yet tried: live
-> ticks from a broker account, the real DegenView window, and the Python script against the
-> `MetaTrader5` package.
-
 ## Windows app
 
 The easiest way. No Python, no files to copy into MetaTrader, no URL to allow in its options.
 
-1. In DegenView, open Settings ▸ Data Sources, add a push source and copy its token.
+1. In DegenView, open Settings ▸ Data Sources ▸ Add a source ▸ Add MetaTrader 5… and copy the token.
 2. Start MetaTrader 5 and log in to your account (a demo account works).
-3. Run `DegenViewMT5Bridge.exe` (from the latest release, or from the
-   *Build Windows app* workflow), paste the token on its Settings page and press Start.
+3. Run `DegenViewMT5Bridge.exe` (from the
+   [latest release](https://github.com/degenview/mt5-bridge/releases/latest)), paste the token on
+   its Settings page and press Start.
+
+![The Settings page: push token, broker clock, the chosen symbols, History bars and the advanced fields](docs/images/settings.png)
 
 Under **Symbols**, **Browse…** lists every symbol the terminal knows, grouped (Forex, Commodities,
 Crypto, Indices, Stocks and so on) and searchable by name or description: tick the ones to send, or
@@ -40,6 +42,8 @@ sent. It works while the bridge runs, which then starts again with the new choic
 in them (`US 30`, `Volatility 75 Index`) are kept whole; a name MetaTrader does not list can be typed
 into the search and added.
 
+![The symbol picker, searching for eur, with three forex pairs ticked](docs/images/symbols.png)
+
 The window shows what the bridge is doing (connecting, sending history, live, waiting for DegenView,
 or why it stopped) and what you need to do, such as raising MetaTrader's Max bars in chart; its
 Activity page keeps the log. It reads the clock from a live price when the market is open ("Detect
@@ -47,12 +51,15 @@ automatically"). Settings save as you type and a log (`bridge.log`) is written, 
 `%APPDATA%\DegenViewMT5Bridge`; with a token saved, it starts sending when you open it. Windows may
 warn that the app is from an unknown publisher: it is not code-signed.
 
-Status: built in CI from hash-pinned dependencies; CI proves it can load the `MetaTrader5` package.
-Run in a Windows VM against a logged-in MetaQuotes demo account it detected the clock, registered 13
-symbols, sent 50,000 M1 bars each, and kept the forming bar current; the last bar matched UTC now.
-Not yet tried: a real broker account, and the app against DegenView itself (only against its push-API
-code). Leave the *MetaTrader* field (Settings ▸ Advanced) empty unless you run several terminals:
-naming the path of a terminal that is already running made MetaTrader's API time out in that test.
+Leave the *MetaTrader* field (Settings ▸ Advanced) empty unless you run several terminals: naming the
+path of a terminal that is already running made MetaTrader's API time out in testing.
+
+## Status
+
+The Windows app and the Expert Advisor were run in MetaTrader 5 (Windows) against a MetaQuotes demo
+account and a stand-in for DegenView's push API. Not yet tried: a real broker account, live ticks
+while the market is open, and the current builds against DegenView itself. `python -m unittest
+discover -s python/tests` covers the bridge with a scripted terminal.
 
 Releases: pushing a `v*` tag builds the exe and drafts a GitHub release with its SHA-256.
 
