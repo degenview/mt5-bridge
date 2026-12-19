@@ -135,6 +135,8 @@ class SymbolChoiceTests(unittest.TestCase):
         self.assertEqual(choice.result(), ["OLDNAME", "EURUSD"])
         choice.toggle("OLDNAME")
         self.assertEqual(choice.result(), ["EURUSD"])
+        # A list typed with spaces, as older versions allowed, is several names.
+        self.assertEqual(self.make(["EURUSD GBPUSD"]).result(), ["EURUSD", "GBPUSD"])
 
     def test_a_typed_name_can_be_added(self):
         choice = self.make()

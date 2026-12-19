@@ -189,6 +189,7 @@ class SymbolChoice:
     def __init__(self, infos: List[core.SymbolInfo], chosen: List[str]) -> None:
         self.groups = core.group_symbols(infos)
         listed = {info.name for info in infos}
+        chosen = core.expand_names(chosen, listed)   # a list typed with spaces is several names
         missing = [name for name in chosen if name not in listed]
         if missing:
             self.groups = {NOT_LISTED: [core.SymbolInfo(name, "", "", 0, 0.0, "")
