@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import queue
-import sys
 import time
 import tkinter as tk
 import webbrowser
@@ -22,6 +21,7 @@ import degenview_mt5_look as look
 from degenview_mt5_look import CARD, GREEN, ORANGE, RED, TEXT, TEXT2, TEXT3, WINDOW, hexa, mix
 
 TITLE = "DegenView MT5 Bridge"
+APP_ID = "DegenView.MT5Bridge"   # groups the taskbar button under this app and its icon
 WIDTH = 640          # points
 MARGIN = 22          # points, round the page
 PAGES = [("Activity", "activity"), ("Settings", "settings")]
@@ -31,15 +31,11 @@ TONES = {"idle": TEXT3, "live": GREEN, "waiting": ORANGE, "failed": RED}
 
 
 def run(path: str) -> None:
-    look.prepare_process(gui_app_id())
+    look.prepare_process(APP_ID)
     root = tk.Tk(className="DegenViewMT5Bridge")
     root.withdraw()
     Window(root, path)
     root.mainloop()
-
-
-def gui_app_id() -> str:
-    return "DegenView.MT5Bridge"
 
 
 class Window:
@@ -548,16 +544,21 @@ class LogPanel(look.Card):
         self.bar.pack(side="right", fill="y", padx=(0, px(2)), pady=px(6))
         self.text.pack(side="left", fill="both", expand=True)
         self.empty.place(relx=0.5, rely=0.5, anchor="center")
+        # Keeps to the newest line until scrolled back. Read from what is on screen: Tk works
+        # out the heights of wrapped lines in the background, so yview's fractions are guesses.
+        self.follow = True
+        self.text.bind("<Map>", lambda _e: self.follow and self.text.see("end"))
 
     def add(self, stamp: str, text: str, tag: str) -> None:
         self.empty.place_forget()
         t = self.text
-        following = t.yview()[1] >= 0.999
+        if t.winfo_ismapped():
+            self.follow = t.dlineinfo("end-1c") is not None
         t.configure(state="normal")
         t.insert("end", stamp + "\t", ("time",), text + "\n", (tag,))
         lines = int(t.index("end-1c").split(".")[0])
         if lines > MAX_LINES:
             t.delete("1.0", f"{lines - MAX_LINES}.0")
         t.configure(state="disabled")
-        if following:
+        if self.follow:
             t.see("end")

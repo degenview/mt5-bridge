@@ -289,7 +289,6 @@ def _eye_lid(top: bool) -> List[Tuple[float, float]]:
 
 ICONS: Dict[str, Tuple[List[List[Tuple[float, float]]], List[Tuple[float, float, float]]]] = {
     "chevron-down": ([[(0.28, 0.4), (0.5, 0.62), (0.72, 0.4)]], []),
-    "chevron-right": ([[(0.4, 0.28), (0.62, 0.5), (0.4, 0.72)]], []),
     "check": ([[(0.2, 0.53), (0.4, 0.73), (0.8, 0.29)]], []),
     "eye": ([_eye_lid(True), _eye_lid(False)], [(0.5, 0.5, 0.12)]),
     "eye-off": ([_eye_lid(True), _eye_lid(False), [(0.16, 0.16), (0.84, 0.84)]], [(0.5, 0.5, 0.12)]),
