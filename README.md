@@ -4,7 +4,10 @@ Sends the candles of a MetaTrader 5 terminal to [DegenView](https://github.com/d
 where they are charted like any market: as `CUSTOM:EURUSD`, `CUSTOM:XAUUSD` and so on, on charts, in
 watchlists, in Pine scripts, alerts and replay.
 
-**[Download for Windows](https://github.com/degenview/mt5-bridge/releases/latest)** ·
+**macOS and Linux: [download the Expert Advisor](mql5/DegenViewBridge.mq5)**, then
+[set it up](#expert-advisor). Releases after v0.2.0 also carry it, with its SHA-256.\
+**Windows: [download the app](https://github.com/degenview/mt5-bridge/releases/latest)**.
+
 [User guide](https://docs.degenview.app/markets/metatrader) ·
 [DegenView](https://degenview.app)
 
@@ -13,15 +16,34 @@ watchlists, in Pine scripts, alerts and replay.
 MetaTrader 5 has no public market-data API, so the data has to leave the terminal itself. Three ways
 do it, all using DegenView's push API (Settings ▸ Data Sources ▸ Add a push source):
 
-| | Windows app | Expert Advisor | Python script |
+| | Expert Advisor | Windows app | Python script |
 | --- | --- | --- | --- |
-| File | `DegenViewMT5Bridge.exe` | `mql5/DegenViewBridge.mq5` | `python/degenview_mt5.py` |
-| Needs | Nothing to install | Nothing but the terminal | Python 3.10+ and `pip install MetaTrader5` |
-| Runs | In its own small window | Inside the terminal, on one chart | Beside it, in a console |
-| Good for | Most people | People who prefer to stay in the terminal | Several terminals, headless, scripting |
+| File | `DegenViewBridge.mq5` | `DegenViewMT5Bridge.exe` | `python/degenview_mt5.py` |
+| System | macOS, Linux, Windows | Windows | Windows |
+| Needs | Nothing but the terminal | Nothing to install | Python 3.10+ and `pip install MetaTrader5` |
+| Runs | Inside the terminal, on one chart | In its own small window | Beside it, in a console |
+| Good for | macOS and Linux; staying in the terminal | Most Windows users | Several terminals, headless, scripting |
 
-Both do the same: register each symbol in DegenView, send the history the first time, then keep the
+All do the same: register each symbol in DegenView, send the history the first time, then keep the
 forming bar current. Send M1 and DegenView builds every longer timeframe from it.
+
+## Expert Advisor
+
+The way to do it on macOS and Linux; it works on Windows too. Download `DegenViewBridge.mq5` from
+this repository ([`mql5/`](mql5/DegenViewBridge.mq5)) or from a
+[release](https://github.com/degenview/mt5-bridge/releases) after v0.2.0. It comes as source, which
+MetaEditor compiles on your computer.
+
+1. In DegenView, open Settings ▸ Data Sources ▸ Add a source ▸ Add MetaTrader 5… and copy the token.
+2. In MetaTrader: **File ▸ Open Data Folder**, copy `DegenViewBridge.mq5` into `MQL5\Experts`.
+3. Open it in MetaEditor (F4) and compile (F7).
+4. **Tools ▸ Options ▸ Expert Advisors ▸ Allow WebRequest for listed URL**: add
+   `http://127.0.0.1:8766` (the push source's address).
+5. Drag **DegenViewBridge** onto any chart. In its inputs paste the token and set the server clock
+   (`InpStandardHours` and `InpDaylight`: `ny-close` is 2 and US, `eu` is 2 and EU, `utc` is 0 and None).
+6. The chart shows how many symbols are being sent. Leave the chart open.
+
+By default it sends every symbol in **Market Watch**; `InpSymbols` names some instead.
 
 ## Windows app
 
@@ -58,15 +80,20 @@ path of a terminal that is already running made MetaTrader's API time out in tes
 
 The Windows app and the Expert Advisor were run in MetaTrader 5 (Windows) against a MetaQuotes demo
 account and a stand-in for DegenView's push API. Not yet tried: a real broker account, live ticks
-while the market is open, and the current builds against DegenView itself. `python -m unittest
+while the market is open, and the current builds against DegenView itself. On macOS the Expert
+Advisor compiled and ran, but DegenView needs the fix for
+[degenview#1867](https://github.com/degenview/degenview/issues/1867) to accept its requests. Linux
+has not been tried. `python -m unittest
 discover -s python/tests` covers the bridge with a scripted terminal.
 
-Releases: pushing a `v*` tag builds the exe and drafts a GitHub release with its SHA-256.
+Releases: pushing a `v*` tag builds the exe and drafts a GitHub release with it and the Expert
+Advisor's source, each with its SHA-256.
 
 ## Requirements
 
 - **DegenView and MetaTrader 5 on the same computer.** The push API listens on `127.0.0.1` only, and
-  only while DegenView is open. The Python package for MetaTrader 5 exists for Windows only.
+  only while DegenView is open. The Python package for MetaTrader 5 exists for Windows only, so
+  macOS and Linux use the Expert Advisor.
 - A push source in DegenView with **"add and describe symbols"** switched on, and its token (shown once).
 - A terminal that is logged in to an account.
 
@@ -88,18 +115,6 @@ close is midnight): that is `ny-close`.
 To find yours: with the market open, compare a chart's newest bar with a clock set to UTC. The bridge
 also compares the newest tick with your computer's clock when it starts and warns when they disagree
 (a closed market looks like a different clock, so it only warns). Ask your broker if unsure.
-
-## Expert Advisor
-
-1. In MetaTrader: **File ▸ Open Data Folder**, copy `DegenViewBridge.mq5` into `MQL5\Experts`.
-2. Open it in MetaEditor (F4) and compile (F7).
-3. **Tools ▸ Options ▸ Expert Advisors ▸ Allow WebRequest for listed URL**: add
-   `http://127.0.0.1:8766` (the push source's address).
-4. Drag **DegenViewBridge** onto any chart. In its inputs paste the token and set the server clock
-   (`InpStandardHours` and `InpDaylight`: `ny-close` is 2 and US, `eu` is 2 and EU, `utc` is 0 and None).
-5. The chart shows how many symbols are being sent. Leave the chart open.
-
-By default it sends every symbol in **Market Watch**; `InpSymbols` names some instead.
 
 ## Python script
 

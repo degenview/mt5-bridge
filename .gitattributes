@@ -1,0 +1,2 @@
+# The release ships this file as it is checked out, also on the Windows runner: keep its LF endings.
+*.mq5 text eol=lf
